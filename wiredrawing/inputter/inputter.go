@@ -18,7 +18,8 @@ import (
 // ----------------------------------------------
 
 // StandByInput 標準入力を待ち受ける関数
-func StandByInput(phpPath string, inputPrompt string, saveFileName string) (bool, error) {
+// session には実行先（local・WSL・Docker）と実行方式（repl・once）を渡す。
+func StandByInput(session *Session, inputPrompt string, saveFileName string) (bool, error) {
 	processId := os.Getpid()
 	fmt.Println("------------------------------------------------")
 	fmt.Printf("Process Id: %v \n", processId)
@@ -26,14 +27,11 @@ func StandByInput(phpPath string, inputPrompt string, saveFileName string) (bool
 	fmt.Println("直前までの入力内容を確認: Input `cat` ")
 	fmt.Println("直前の入力を取り消す: Input `rollback` ")
 	fmt.Println("シェルを終了する: Input `exit` then `yes` ")
+	fmt.Println("実行中の処理を停止する: Ctrl + C ")
+	fmt.Println("実行先・実行方式の確認と変更: Input `:config` / `:set` / `:mode` (`:help` で一覧) ")
 	fmt.Println("------------------------------------------------")
+	session.PrintSummary()
 
-	// phpPathが未指定の場合はハイフンが設定されているため
-	// それ以外の場合は指定したphpパスで実行する
-	var phpExecutePath = "php"
-	if phpPath != "-" {
-		phpExecutePath = phpPath
-	}
 	// ターミナルを終了させるためのキーワード群
 	//var wordsToExit = make([]string, 0, 32)
 	var wordsToExit []string = []string{
@@ -41,14 +39,6 @@ func StandByInput(phpPath string, inputPrompt string, saveFileName string) (bool
 		"Y",
 		"yes",
 	}
-
-	ngFileTemp, err := os.CreateTemp("", ".validation.dat.")
-	if err != nil {
-		panic(err)
-	}
-	// <?php を 一行目に書き込む
-	_, _ = ngFileTemp.Write([]byte("<?php " + "\n"))
-	ngFile := ngFileTemp.Name()
 
 	// ----------------------------------------------
 	// 標準入力を可能にする
@@ -59,9 +49,8 @@ func StandByInput(phpPath string, inputPrompt string, saveFileName string) (bool
 	//var previousInputText = ""
 
 	// forループ外で宣言する
-	var php = wiredrawing.PHPExecuter{
-		PhpPath: phpExecutePath,
-	}
+	// 実行は runner パッケージ経由で行う（実行先は session.Settings）
+	var php = wiredrawing.PHPExecuter{}
 	php.InitDB()
 
 	// ヘルプメッセージを定義
@@ -72,6 +61,7 @@ func StandByInput(phpPath string, inputPrompt string, saveFileName string) (bool
 	helpMessages = append(helpMessages, fmt.Sprintf("cat:      入力済みの内容を表示します."))
 	helpMessages = append(helpMessages, fmt.Sprintf("exit:     アプリケーションを終了します."))
 	helpMessages = append(helpMessages, fmt.Sprintf("errors:   過去のエラーを全て表示します."))
+	helpMessages = append(helpMessages, fmt.Sprintf(":help:    実行先・実行方式を変更するコマンドを表示します."))
 	var helpMessage = strings.Join(helpMessages, "\n")
 
 	var rawInputText string = ""
@@ -83,12 +73,7 @@ func StandByInput(phpPath string, inputPrompt string, saveFileName string) (bool
 			runtime.ReadMemStats(&mem)
 			fmt.Println(mem.Alloc, mem.TotalAlloc, mem.HeapAlloc, mem.HeapSys)
 		}()
-		php.SetNgFile(ngFile)
 		fmt.Print(config.ColorWrapping("0", prompt))
-		if php.IsPermissibleError == true {
-			fmt.Print("\033[33m")
-			fmt.Print(config.ColorWrapping("33", prompt))
-		}
 		// 両端のスペースを削除
 		var isExit int
 		// multiline-ny側で非同期実行するためにphpオブジェクトを渡す
@@ -103,6 +88,13 @@ func StandByInput(phpPath string, inputPrompt string, saveFileName string) (bool
 
 		if len(inputText) == 0 {
 			runtime.GC()
+			continue
+		}
+
+		// 「:」で始まる入力は実行先・実行方式を変更するコマンド
+		if strings.HasPrefix(inputText, ":") {
+			session.HandleCommand(inputText)
+			inputText = ""
 			continue
 		}
 
@@ -121,19 +113,9 @@ func StandByInput(phpPath string, inputPrompt string, saveFileName string) (bool
 			continue
 		} else if inputText == "rollback" {
 			php.Rollback()
-			isFatal, _ := php.DetectFatalError(1)
-			errorBuffer := php.ErrorBuffer
-			if isFatal == true {
-				prompt = " ... "
-			} else {
-				if len(errorBuffer) > 0 {
-					prompt = " ... "
-				} else {
-					prompt = " " + (inputPrompt) + " "
-				}
-			}
-			cl := php.SetPreviousList(0)
-			_, _ = php.Execute(false, 1)
+			// 取り消し後の出力位置は記録から戻す（コードを再実行しない）
+			php.RestoreOffset()
+			prompt = " " + (inputPrompt) + " "
 			logs := php.Cat(1)
 			for index := range logs {
 				indexStr := fmt.Sprintf("%04d", logs[index]["id"])
@@ -142,7 +124,7 @@ func StandByInput(phpPath string, inputPrompt string, saveFileName string) (bool
 				var _ []string = strings.Split(statement, "\n")
 				fmt.Println(config.ColorWrapping("32", statement))
 			}
-			php.SetPreviousList(cl)
+			inputText = ""
 			continue
 		}
 
@@ -183,8 +165,8 @@ func StandByInput(phpPath string, inputPrompt string, saveFileName string) (bool
 			php.Clear()
 			// ただPHP開始タグのみ先頭に追記しておく
 			php.WriteToNg("<?php "+"\n", 1)
+			php.ResetOffsets()
 			fmt.Print("\033[0m")
-			php.IsPermissibleError = false
 			prompt = fmt.Sprintf(" %s ", inputPrompt)
 			runtime.GC()
 			debug.FreeOSMemory()
@@ -202,46 +184,19 @@ func StandByInput(phpPath string, inputPrompt string, saveFileName string) (bool
 			continue
 		}
 
-		php.WriteToNg(rawInputText+"\n", 1)
-		// ----------------------------------------------------------------
-		// Fatal Error以外を検出する
-		// ----------------------------------------------------------------
-		isFatal, err := php.DetectFatalError(1)
-		if err != nil {
-			panic(err)
-		}
-
-		// FatalErrorの場合
-		if isFatal == true {
-			// PHP オブジェクトからErrorBufferを取り出す
-			errorBuffer := php.ErrorBuffer
-			if len(errorBuffer) > 0 {
-				if php.IsPermissibleError == true {
-					prompt = " ... "
-				} else {
-					// Fatal Errorが検出された場合はエラーメッセージを表示して終了
-					fmt.Println(config.ColorWrapping("31", string(errorBuffer)))
-					// 事前検証用のfileの中身を本実行用fileの中身と同じにする
-					php.Rollback()
-				}
-				continue
+		// once: 入力ごとに新しいPHPプロセスで1回だけ実行する（Laravel・WSL・Docker の既定）
+		if session.EffectiveMode() == "once" {
+			if session.RunOnce(rawInputText) {
+				inputText = ""
 			}
-		} else if (isFatal == false) && len(php.ErrorBuffer) > 0 {
-			// Fatal Error ではないがErrorBufferが空ではない場合
-			fmt.Println(config.ColorWrapping("33", string(php.ErrorBuffer)))
-			// 事前検証用のfileの中身を本実行用fileの中身と同じにする
-			php.Rollback()
 			continue
 		}
 
-		if outputSize, err := php.Execute(true, 1); err != nil {
-			fmt.Println(config.ColorWrapping("31", err.Error()))
-		} else {
-			if outputSize > 0 {
-				fmt.Print(config.ColorWrapping("0", "\n"))
-			} else {
-				fmt.Print(config.ColorWrapping("0", ""))
-			}
+		// repl: 入力を蓄積し、全体を1回だけ実行して新しい出力だけを表示する。
+		// エラー・警告が出た入力は取り消し、次の入力欄に残す。
+		latestID := php.WriteToNg(rawInputText+"\n", 1)
+		if !php.RunAccumulated(session.Settings, latestID) {
+			continue
 		}
 		inputText = ""
 		prompt = fmt.Sprintf(" %s ", inputPrompt)

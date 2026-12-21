@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"phpgo/cmd"
 	"phpgo/config"
+	"phpgo/runner"
 	//"phpgo/errorhandler"
 	//"phpgo/wiredrawing"
 	"phpgo/wiredrawing/inputter"
@@ -45,6 +46,13 @@ func main() {
 	if *phpPath == "-" {
 		// デフォルトのままの場合は<php>に設定
 		*phpPath = "php"
+	}
+
+	// 実行先・実行条件（PHP Workbench と同等）
+	session, err := newSession(commandLineOption, *phpPath)
+	if err != nil {
+		fmt.Println(config.ColorWrapping(config.Red, err.Error()))
+		os.Exit(1)
 	}
 
 	// 割り込み監視用
@@ -89,6 +97,11 @@ func main() {
 			if code == 1 {
 				os.Exit(code)
 			} else if code == 4 {
+				// 実行中なら PHP（WSL・Docker ではリモート側も）を停止する
+				if runner.StopActive() {
+					fmt.Print(config.ColorWrapping(config.Yellow, "[実行中の処理を停止しています...]\r\n"))
+					continue
+				}
 				fmt.Printf(config.ColorWrapping(config.Yellow, "Please input the word 'exit' to exit the program.\r\n"))
 				//fmt.Print("[Ignored interrupt].\r\n")
 			} else {
@@ -107,7 +120,7 @@ func main() {
 		if err := recover(); err != nil {
 			if err, ok := err.(error); ok {
 				fmt.Println(err)
-				_, err = inputter.StandByInput(*phpPath, *prompt, *saveFileName)
+				_, err = inputter.StandByInput(session, *prompt, *saveFileName)
 			} else {
 				fmt.Printf("%T\r\n", err)
 				fmt.Println("errorの型アサーションに失敗")
@@ -115,9 +128,42 @@ func main() {
 		}
 	}()
 	//fmt.Println(inputter.ColorWrapping(config.Green, "[The applicaiton was just started.]"))
-	_, err = inputter.StandByInput(*phpPath, *prompt, *saveFileName)
+	_, err = inputter.StandByInput(session, *prompt, *saveFileName)
 	if err != nil {
 		panic(err)
 	}
 
+}
+
+// newSession はコマンドライン引数から実行先・実行方式を組み立てる。
+func newSession(o cmd.CommandLineOption, phpPath string) (*inputter.Session, error) {
+	s := runner.DefaultSettings()
+	s.PhpPath = phpPath
+	s.Target = o.Target
+	s.Project = o.Project
+	s.Runtime = o.Runtime
+	s.Bootstrap = o.Bootstrap
+	s.Autoload = !o.NoAutoload
+	s.Timeout = o.Timeout
+	s.OutputLimitMB = o.OutputLimitMB
+	s.WslDistribution = o.WslDistribution
+	s.WslPhpPath = o.WslPhpPath
+	s.DockerHost = o.DockerHost
+	s.DockerContext = o.DockerContext
+	s.DockerContainer = o.DockerContainer
+	s.DockerPhpPath = o.DockerPhpPath
+	s.DockerUser = o.DockerUser
+	s.TrustProject = o.TrustProject
+	if s.Timeout < 1 || s.Timeout > 300 {
+		return nil, fmt.Errorf("--timeout は1〜300秒で指定してください。")
+	}
+	normalized, err := s.Normalized()
+	if err != nil {
+		return nil, err
+	}
+	session := &inputter.Session{Settings: normalized, Mode: o.Mode, Eval: o.Eval}
+	if err := session.Validate(); err != nil {
+		return nil, err
+	}
+	return session, nil
 }

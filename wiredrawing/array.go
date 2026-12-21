@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha512"
 	"database/sql"
-	"errors"
 	"fmt"
 	_ "github.com/glebarez/go-sqlite"
 	"github.com/hymkor/go-multiline-ny"
@@ -16,10 +15,7 @@ import (
 	"log"
 	"math/rand"
 	"os"
-	"os/exec"
-	"phpgo/config"
 	. "phpgo/errorhandler"
-	"regexp"
 	//"runtime"
 	//"runtime/debug"
 	"strings"
@@ -49,6 +45,8 @@ func InArray(needle string, haystack []string) bool {
 }
 
 var ed multiline.Editor
+
+var history = simplehistory.New()
 
 var worsToExis []string = []string{
 	"exit",
@@ -97,6 +95,10 @@ func StdInput(prompt string, previousInput string, p *PHPExecuter) (string, int)
 		if len(replaceLines) == 0 {
 			return false
 		}
+		// 「:」で始まる1行（:mode・:set など）はEnterだけで確定する
+		if len(replaceLines) == 1 && strings.HasPrefix(replaceLines[0], ":") {
+			return true
+		}
 		// 最後の行が指定された値で終わっている場合はtrueを返却する
 		var f string = replaceLines[len(replaceLines)-1]
 		if InArray(f, worsToExis) {
@@ -113,7 +115,7 @@ func StdInput(prompt string, previousInput string, p *PHPExecuter) (string, int)
 	// (On other operating systems, it can be ommited)
 	ed.SetWriter(colorable.NewColorableStdout())
 
-	history := simplehistory.New()
+	// 履歴は入力のたびに作り直さず、起動中は保持する
 	ed.SetHistory(history)
 	ed.SetHistoryCycling(true)
 
@@ -161,12 +163,10 @@ func StdInput(prompt string, previousInput string, p *PHPExecuter) (string, int)
 }
 
 type PHPExecuter struct {
-	PhpPath            string
-	IsPermissibleError bool
-	ErrorBuffer        []byte
-	ngFile             string
-	ngFileFp           *os.File
-	previousLine       int
+	// 前回までに表示した標準出力のバイト数（累積実行で新しい出力だけを表示するため）
+	previousLine int
+	// 各入力（phptext.id）まで実行したときの標準出力のバイト数（rollback 用）
+	offsets map[int]int
 	// アプリケーション起動時からの全エラーメッセージを保持する
 	wholeErrors []string
 	db          *sql.DB
@@ -307,187 +307,6 @@ func (p *PHPExecuter) SetPreviousList(number int) int {
 func (p *PHPExecuter) GetPreviousList() int {
 	var currenetLine int = p.previousLine
 	return currenetLine
-}
-func (p *PHPExecuter) SetPhpExcutePath(phpPath string) {
-	if phpPath == "" {
-		p.PhpPath = "php"
-	}
-	p.PhpPath = phpPath
-}
-
-func (p *PHPExecuter) Execute(showBuffer bool, isProd int) (int, error) {
-	logs := p.Cat(isProd)
-	phpLogs := ""
-	for index := range logs {
-		phpLogs += logs[index]["text"].(string) + "\n"
-	}
-	fp, _ := os.OpenFile(p.ngFile, os.O_RDWR, 0777)
-	Catch(fp.Truncate(0))
-	Catch(fp.Seek(0, 0))
-	Catch(fp.WriteString(phpLogs))
-	var colorCode string = config.Blue
-
-	command := exec.Command(p.PhpPath, fp.Name())
-
-	buffer, err := command.StdoutPipe()
-	if err != nil {
-		return 0, err
-	}
-	err = command.Start()
-	if err != nil {
-		return 0, err
-	}
-	var currentLine int
-
-	const ensureLength int = 4096
-
-	currentLine = 0
-	var outputSize int = 0
-	fmt.Print("\033[0m")
-	_, _ = os.Stdout.WriteString("\033[" + colorCode + "m")
-	for {
-		readData := make([]byte, ensureLength)
-		n, err := buffer.Read(readData)
-		if (err != nil) && (err != io.EOF) {
-			fmt.Printf(err.Error())
-			readData = nil
-			break
-		}
-		if n == 0 {
-			readData = nil
-			break
-		}
-		// 正味のバッファを取り出す
-		readData = readData[:n]
-
-		from := currentLine
-		to := currentLine + n
-		if (currentLine + n) >= p.previousLine {
-			if from < p.previousLine && p.previousLine <= to {
-				diff := p.previousLine - currentLine
-				tempSlice := readData[diff:]
-				// 出力内容の表示フラグがtrueの場合のみ
-				outputSize += len(tempSlice)
-				if showBuffer == true {
-					Catch(fmt.Fprintf(os.Stdout, string(tempSlice)))
-				}
-			} else {
-				// 出力内容の表示フラグがtrueの場合のみ
-				outputSize += len(readData)
-				if showBuffer == true {
-					Catch(fmt.Fprintf(os.Stdout, string(readData)))
-				}
-			}
-		}
-		currentLine += n
-		readData = nil
-	}
-	p.previousLine = currentLine
-	_ = command.Wait()
-	// 使用したメモリを開放してみる
-	//runtime.GC()
-	//debug.FreeOSMemory()
-	// コンソールのカラーをもとにもどす
-	_, _ = os.Stdout.WriteString("\033[0m")
-	//debug.FreeOSMemory()
-	p.ErrorBuffer = []byte{}
-	//// 再度新規pointerとしてokFileFpを開く
-	//pe.okFileFp, err = os.OpenFile(pe.okFile, os.O_RDWR, 0777)
-	return outputSize, nil
-}
-
-// DetectFatalError ----------------------------------------
-// 事前にPHPの実行結果がエラーであるかどうかを判定する
-func (p *PHPExecuter) DetectFatalError(isProd int) (bool, error) {
-
-	defer func() {
-		if err := recover(); err != nil {
-			if err, ok := err.(error); ok {
-				fmt.Println(err)
-				return
-				//return []byte{}, err
-			}
-		}
-		return
-	}()
-	//panic(errors.New("意図しないエラー"))
-	// PHPのエラーメッセージの正規表現を事前コンパイルする
-	//const ParseErrorString = `PHP[ ]+?Parse[ ]+?error:[ ]+?syntax[ ]+?error`
-	const ParseErrorString = `PHP[ ]+?Parse[ ]+?error:[ ]+?`
-	var parseErrorRegex = regexp.MustCompile(ParseErrorString)
-	p.IsPermissibleError = false
-
-	logs := p.Cat(isProd)
-	phpLogs := ""
-	for index := range logs {
-		phpLogs += logs[index]["text"].(string) + "\n"
-	}
-	fp, _ := os.OpenFile(p.ngFile, os.O_RDWR, 0777)
-	Catch(fp.Truncate(0))
-	Catch(fp.Seek(0, 0))
-	Catch(fp.WriteString(phpLogs))
-	// 終了コードが不正な場合,FatalErrorを取得する
-	c := exec.Command(p.PhpPath, fp.Name())
-	buffer, err := c.StderrPipe()
-	if err != nil {
-		fmt.Printf("err in DetectFatalError: %v\n", err)
-	}
-	// 戻り値自体がインターフェースである以上,*os.File型へは代入できない
-	// そのためどうしても具象型にしたい場合は型アサーションを使う
-	buffer, ok := buffer.(*os.File)
-	if ok != true {
-		panic(errors.New("failed to convert io.Reader to *os.File"))
-	}
-	_ = c.Start()
-	loadedByte, err := io.ReadAll(buffer)
-	if err != nil {
-		// 実行結果の出力, PHPのFatal Errorかどうか, Goのエラー
-		return false, err
-		//return []byte{}, true, err
-	}
-	_ = c.Wait()
-
-	//fmt.Printf("ExitCode: %v\n", c.ProcessState.ExitCode())
-	if c.ProcessState.ExitCode() == 0 {
-		if len(loadedByte) > 0 {
-			// Fatal Error in PHP ではない
-			// また標準エラー出力はオブジェクトから取得する
-			p.ErrorBuffer = loadedByte
-			p.wholeErrors = append(p.wholeErrors, string(loadedByte))
-			return false, nil
-			//return loadedByte, false, nil
-		}
-		// 終了コードが正常な場合,何もしない
-		p.ErrorBuffer = []byte{}
-		return false, nil
-	}
-	// エラー内容がシンタックスエラーなら許容する
-	if parseErrorRegex.MatchString(string(loadedByte)) {
-		p.IsPermissibleError = false
-	}
-	// シンタックスエラーのみ許容するが Fatal Error in PHP である
-	p.ErrorBuffer = loadedByte
-	p.wholeErrors = append(p.wholeErrors, string(loadedByte))
-	return true, nil
-}
-
-func (p *PHPExecuter) DetectErrorExceptFatalError() ([]byte, error) {
-	c := exec.Command(p.PhpPath, p.ngFile)
-	buffer, err := c.StderrPipe()
-	if err != nil {
-		return []byte{}, err
-	}
-	_ = c.Start()
-	loadedByte, err := io.ReadAll(buffer)
-	//loadedByte, err := ioutil.ReadAll(buffer)
-	_ = c.Wait()
-	return loadedByte, nil
-}
-
-func (p *PHPExecuter) SetNgFile(ngFile string) {
-	if p.ngFile == "" {
-		p.ngFile = ngFile
-	}
 }
 
 // WriteToDB 指定したテキストをSqliteに書き込む

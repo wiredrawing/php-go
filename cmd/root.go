@@ -55,6 +55,25 @@ type CommandLineOption struct {
 	Toggle       bool
 	SaveFileName string
 	EditorPath   string
+
+	// 実行先・実行条件（PHP Workbench と同等）
+	Target          string
+	Project         string
+	Runtime         string
+	Bootstrap       string
+	NoAutoload      bool
+	Timeout         int
+	OutputLimitMB   int
+	Mode            string
+	Eval            string
+	WslDistribution string
+	WslPhpPath      string
+	DockerHost      string
+	DockerContext   string
+	DockerContainer string
+	DockerPhpPath   string
+	DockerUser      string
+	TrustProject    bool
 }
 
 func Execute() CommandLineOption {
@@ -92,6 +111,7 @@ func Execute() CommandLineOption {
 	config["message"] = message
 	config["prompt"] = prompt
 
+	flags := rootCmd.Flags()
 	var commandLineOption CommandLineOption = CommandLineOption{
 		Phppath:      phppath,
 		Surveillance: surveillance,
@@ -103,6 +123,23 @@ func Execute() CommandLineOption {
 		SaveFileName: saveFileName,
 		EditorPath:   editorPath,
 	}
+	commandLineOption.Target, _ = flags.GetString("target")
+	commandLineOption.Project, _ = flags.GetString("project")
+	commandLineOption.Runtime, _ = flags.GetString("runtime")
+	commandLineOption.Bootstrap, _ = flags.GetString("bootstrap")
+	commandLineOption.NoAutoload, _ = flags.GetBool("no-autoload")
+	commandLineOption.Timeout, _ = flags.GetInt("timeout")
+	commandLineOption.OutputLimitMB, _ = flags.GetInt("output-limit")
+	commandLineOption.Mode, _ = flags.GetString("mode")
+	commandLineOption.Eval, _ = flags.GetString("eval")
+	commandLineOption.WslDistribution, _ = flags.GetString("wsl-distro")
+	commandLineOption.WslPhpPath, _ = flags.GetString("wsl-php")
+	commandLineOption.DockerHost, _ = flags.GetString("docker-host")
+	commandLineOption.DockerContext, _ = flags.GetString("docker-context")
+	commandLineOption.DockerContainer, _ = flags.GetString("docker-container")
+	commandLineOption.DockerPhpPath, _ = flags.GetString("docker-php")
+	commandLineOption.DockerUser, _ = flags.GetString("docker-user")
+	commandLineOption.TrustProject, _ = flags.GetBool("trust-project")
 	//config["saveFileName"] = rootCmd.Flag("save-file-name").Value.String()
 	//for key, value := range config {
 	//	fmt.Printf("%v << %v >>\r\n", key, value)
@@ -119,4 +156,24 @@ func init() {
 	rootCmd.PersistentFlags().StringP("message", "m", "Help message for toggle", "Input the message")
 	rootCmd.PersistentFlags().StringP("prompt", "p", ">>>", "Input the prompt")
 	rootCmd.PersistentFlags().StringP("editor-path", "d", "", "Input the editor path")
+
+	// 実行先・実行条件（PHP Workbench と同等）
+	f := rootCmd.PersistentFlags()
+	f.String("target", "local", "接続先: local（Windows/ローカル）・wsl・docker")
+	f.String("project", "", "プロジェクトフォルダー（local の省略時はカレントディレクトリ、wsl・docker は Linux の絶対パス）")
+	f.String("runtime", "auto", "実行環境: auto（自動判定）・php・laravel（Artisan Tinker）")
+	f.String("bootstrap", "", "実行前に読み込む初期化ファイル")
+	f.Bool("no-autoload", false, "vendor/autoload.php を自動で読み込まない")
+	f.Int("timeout", 30, "実行時間の上限（秒、1〜300）")
+	f.Int("output-limit", 1, "標準出力と標準エラーの合計の上限（MB、0 は上限なし）")
+	f.String("mode", "auto", "実行方式: auto・repl（入力を蓄積して毎回全体を実行）・once（入力ごとに1回だけ実行）")
+	f.String("eval", "code", "once での実行モード: code・expression（式の値を表示）")
+	f.String("wsl-distro", "", "WSL ディストリビューション名")
+	f.String("wsl-php", "php", "WSL 内の PHP")
+	f.String("docker-host", "local", "Docker CLI の場所: local・wsl（WSL 内の docker）")
+	f.String("docker-context", "", "Docker context（省略時は現在の context）")
+	f.String("docker-container", "", "PHP が入ったコンテナ名または ID")
+	f.String("docker-php", "php", "コンテナ内の PHP")
+	f.String("docker-user", "", "コンテナ内の実行ユーザー（例: sail, www-data, UID）")
+	f.Bool("trust-project", false, "Laravel の Restricted Mode を解除して実行する（この接続先に限る）")
 }
