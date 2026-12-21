@@ -2,17 +2,12 @@ package errorhandler
 
 import "log"
 
-func Catch(args ...interface{}) interface{} {
-
-	var err error = nil
-	var ok bool
-	err, ok = args[len(args)-1].(error)
-	if ok == true {
-		// ログを残して終了
-		log.Fatalf("args: %v", args)
-	}
+// Catch は err が非 nil の時にプロセスを log.Fatal で落とす。
+// 旧版は ...interface{} を取り型アサーションで error を取り出していたが、
+// 呼び出しごとの variadic スライス確保と interface boxing を回避するため
+// シグネチャを単一 error に絞った (呼び出し点は全て error を直接渡している)。
+func Catch(err error) {
 	if err != nil {
 		log.Fatalf("error: %v", err)
 	}
-	return err
 }

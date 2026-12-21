@@ -1,16 +1,11 @@
 package wiredrawing
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	//"database/sql"
-	"errors"
 	"fmt"
-	//_ "github.com/glebarez/go-sqlite"
-	"github.com/hymkor/go-multiline-ny"
-	"github.com/mattn/go-colorable"
-	"github.com/nyaosorg/go-readline-ny"
-	"github.com/nyaosorg/go-readline-ny/keys"
-	"github.com/nyaosorg/go-readline-ny/simplehistory"
 	"io"
 	"log"
 	"os"
@@ -18,9 +13,17 @@ import (
 	"phpgo/config"
 	. "phpgo/errorhandler"
 	"regexp"
+
+	//_ "github.com/glebarez/go-sqlite"
+	"github.com/hymkor/go-multiline-ny"
+	"github.com/mattn/go-colorable"
+	"github.com/nyaosorg/go-readline-ny"
+	"github.com/nyaosorg/go-readline-ny/keys"
+	"github.com/nyaosorg/go-readline-ny/simplehistory"
 	//"runtime"
 	//"runtime/debug"
 	"strings"
+	"sync"
 )
 
 type PHPSource struct {
@@ -47,37 +50,59 @@ func InArray(needle string, haystack []string) bool {
 
 var ed multiline.Editor
 
-var worsToExis = []string{
-	"exit",
-	"cat",
-	"yes",
-	"rollback",
-	"save",
-	"clear",
-	"\\c",
+// SubmitOnEnterWhen はキー入力のたびに走るため、線形検索を避けて
+// O(1) ルックアップ可能な set 形式で保持する。
+var worsToExisSet = map[string]struct{}{
+	"exit":     {},
+	"cat":      {},
+	"yes":      {},
+	"rollback": {},
+	"save":     {},
+	"clear":    {},
+	"\\c":      {},
 }
 
-// StdInput ----------------------------------------
-// 標準入力から入力された内容を文字列で返却する
-// ----------------------------------------
-func StdInput(prompt string, previousInput string, p *PHPExecuter) (string, int) {
-	ctx := context.Background()
-	type ac = readline.AnonymousCommand
+// StdInput 用の一度だけの初期化。
+// BindKey / SetPrompt / SubmitOnEnterWhen / SetWriter / SetHistory などは
+// 入力ごとに変える必要がない静的な設定なので、プロセス内で 1 度だけ実行する。
+var (
+	stdInputInitOnce sync.Once
+	stdInputHistory  = simplehistory.New()
+	// エディタ出力と拡張キーボードプロトコルの制御シーケンスを書き込む共有 Writer。
+	stdInputWriter = colorable.NewColorableStdout()
+)
 
+// Ctrl+Enter を Enter と区別するための拡張キーボードプロトコル制御シーケンス。
+// 非対応の端末では単に無視される。
+//   - "\x1b[>4;1m" : xterm modifyOtherKeys=1 (xterm / VTE 系など)
+//   - "\x1b[>1u"   : kitty keyboard protocol disambiguate (kitty / WezTerm / Alacritty / foot など)
+//
+// 入力読み取り中のみ有効化し、PHP 実行中やアプリ終了後に親シェルへ
+// 影響を残さないよう読み取り完了直後に必ず解除する。
+const (
+	enableExtendedKeys  = "\x1b[>4;1m\x1b[>1u"
+	disableExtendedKeys = "\x1b[<u\x1b[>4;0m"
+)
+
+func initStdInput() {
+	type ac = readline.AnonymousCommand
 	Catch(ed.BindKey(keys.Delete, ac(ed.CmdBackwardDeleteChar)))
 	Catch(ed.BindKey(keys.Backspace, ac(ed.CmdBackwardDeleteChar)))
 	Catch(ed.BindKey(keys.Backspace, ac(ed.CmdBackwardDeleteChar)))
 	Catch(ed.BindKey(keys.CtrlBackslash, readline.AnonymousCommand(ed.Submit)))
 	Catch(ed.BindKey(keys.CtrlZ, readline.AnonymousCommand(ed.Submit)))
 	Catch(ed.BindKey(keys.CtrlUnderbar, readline.AnonymousCommand(ed.Submit)))
-	if len(previousInput) > 0 {
-		if previousInput != "exit" && previousInput != "rollback" && previousInput != "cat" && previousInput != "save" {
-			splitPreviousInput := strings.Split(previousInput, "\n")
-			ed.SetDefault(splitPreviousInput)
-		}
-	} else {
-		ed.SetDefault(nil)
-	}
+
+	// Ctrl+Enter で入力内容を実行 (Submit) する。
+	// Windows (conhost / Windows Terminal) は Ctrl+Enter を LF(0x0A) として
+	// 送信するため CtrlJ で検出できる。
+	Catch(ed.BindKey(keys.CtrlJ, ac(ed.Submit)))
+	// Linux の多くの端末は素の状態では Enter と Ctrl+Enter をどちらも CR で
+	// 送信して区別できないため、enableExtendedKeys で有効化したプロトコルが
+	// 送ってくる Ctrl+Enter のシーケンスにもバインドする。
+	Catch(ed.BindKey(keys.Code("\x1b[13;5u"), ac(ed.Submit)))    // kitty protocol / xterm formatOtherKeys=1
+	Catch(ed.BindKey(keys.Code("\x1b[27;5;13~"), ac(ed.Submit))) // xterm modifyOtherKeys
+
 	ed.SetPrompt(func(w io.Writer, lnum int) (int, error) {
 		return fmt.Fprintf(w, "\033[0m%d:>>> ", lnum+1)
 	})
@@ -87,7 +112,7 @@ func StdInput(prompt string, previousInput string, p *PHPExecuter) (string, int)
 		var c = 0
 		for i := len(lines) - 1; i >= 0; i-- {
 			if i == len(lines)-1 {
-				if InArray(lines[i], worsToExis) {
+				if _, ok := worsToExisSet[lines[i]]; ok {
 					return true
 				}
 			}
@@ -121,51 +146,93 @@ func StdInput(prompt string, previousInput string, p *PHPExecuter) (string, int)
 	})
 	// To enable escape sequence on Windows.
 	// (On other operating systems, it can be ommited)
-	ed.SetWriter(colorable.NewColorableStdout())
+	ed.SetWriter(stdInputWriter)
 
-	history := simplehistory.New()
-	ed.SetHistory(history)
+	ed.SetHistory(stdInputHistory)
 	ed.SetHistoryCycling(true)
+}
+
+// readLines は拡張キーボードプロトコルを有効化した状態で ed.Read を実行する。
+// Read から戻ったら (エラーや panic 時も含めて) 即座にプロトコルを解除し、
+// PHP 実行中や終了後のシェルに影響を残さない。
+func readLines(ctx context.Context) ([]string, error) {
+	_, _ = io.WriteString(stdInputWriter, enableExtendedKeys)
+	defer func() {
+		_, _ = io.WriteString(stdInputWriter, disableExtendedKeys)
+	}()
+	return ed.Read(ctx)
+}
+
+// StdInput ----------------------------------------
+// 標準入力から入力された内容を文字列で返却する
+// ----------------------------------------
+func StdInput(prompt string, previousInput string, p *PHPExecuter) (string, int) {
+	stdInputInitOnce.Do(initStdInput)
+
+	ctx := context.Background()
+
+	if len(previousInput) > 0 &&
+		previousInput != "exit" && previousInput != "rollback" &&
+		previousInput != "cat" && previousInput != "save" {
+		ed.SetDefault(strings.Split(previousInput, "\n"))
+	} else {
+		ed.SetDefault(nil)
+	}
 
 	for {
-		//fmt.Print(`[0m`)
-		lines, err := ed.Read(ctx)
+		lines, err := readLines(ctx)
 		if err != nil {
-			Catch(fmt.Fprintln(os.Stderr, err.Error()))
+			_, ferr := fmt.Fprintln(os.Stderr, err.Error())
+			Catch(ferr)
 			return strings.Join(lines, ""), 0
 		}
 		if len(lines) == 0 {
 			return "", 0
 		}
 
-		var fixed []string
-		for _, value := range lines {
-			if len(value) > 0 {
-				fixed = append(fixed, value)
+		// 末尾の非空行が "\\c" センチネルなら除外対象としてインデックスを記録。
+		// (旧コードの "fixed[len(fixed)-1] == \\c なら drop" を中間スライス無しで実現)
+		sentinelIdx := -1
+		for i := len(lines) - 1; i >= 0; i-- {
+			if len(lines[i]) > 0 {
+				if lines[i] == "\\c" {
+					sentinelIdx = i
+				}
+				break
 			}
 		}
-		if len(fixed) == 0 {
+
+		// 履歴用 (空文字以外を含める) と 結果用 (TrimSpace で空でない行のみ) の
+		// 2 文字列を、中間 []string を介さず 1 パスで Builder に積む。
+		var historyBuilder, resultBuilder strings.Builder
+		hasHistory := false
+		hasResult := false
+		for i, v := range lines {
+			if i == sentinelIdx || len(v) == 0 {
+				continue
+			}
+			if hasHistory {
+				historyBuilder.WriteByte('\n')
+			}
+			historyBuilder.WriteString(v)
+			hasHistory = true
+			if strings.TrimSpace(v) != "" {
+				if hasResult {
+					resultBuilder.WriteByte('\n')
+				}
+				resultBuilder.WriteString(v)
+				hasResult = true
+			}
+		}
+		if !hasHistory {
 			return "", 0
 		}
-		if fixed[len(fixed)-1] == "\\c" {
-			fixed = fixed[:len(fixed)-1]
-		}
-		L := strings.Join(fixed, "\n")
-		history.Add(L)
-		var stripLines []string
-		for _, value := range fixed {
-			if strings.TrimSpace(value) != "" {
-				stripLines = append(stripLines, value)
-			}
-		}
-		result := strings.Join(stripLines, "\n")
+
+		stdInputHistory.Add(historyBuilder.String())
+		result := resultBuilder.String()
 		if strings.HasSuffix(result, "_") {
 			result = result[:len(result)-1]
 		}
-		//// 第二引数は<0>
-		//if len(result) > 0 {
-		//	p.WriteToDB(result, 0)
-		//}
 		result = strings.TrimRight(result, "\n")
 		return result, 0
 	}
@@ -181,9 +248,17 @@ type PHPExecuter struct {
 	// アプリケーション起動時からの全エラーメッセージを保持する
 	wholeErrors []string
 	//db              *sql.DB
-	fp            *os.File
-	writtenBuffer [][]byte
-	physicalPath  string
+	fp *os.File
+	// 物理ファイルへ書き込んだ直後の累積バイト数を積むスタック。
+	// Rollback 時に末尾を pop し、その手前の値まで Truncate するための位置情報。
+	// 入力文字列そのものは保持しない (ファイルに書き戻すのと同じ内容を二重に持たない)。
+	sizeStack    []int64
+	physicalPath string
+	// DetectFatalError が PHP を 1 度起動した際に拾った stdout の "新規分" を
+	// キャッシュしておくバッファ。続けて呼ばれる Execute が PHP を再起動せずに
+	// これをそのまま os.Stdout に流すことで、入力 1 回あたりの fork+exec を半減させる。
+	// WriteToFile / Rollback でソースが変わるたびに nil に戻して無効化する。
+	cachedStdout *bytes.Buffer
 }
 
 func (p *PHPExecuter) InitDB() {
@@ -208,8 +283,8 @@ func (p *PHPExecuter) InitDB() {
 	Catch(e)
 	e = p.fp.Close()
 	Catch(e)
-	p.writtenBuffer = make([][]byte, 0)
-	p.writtenBuffer = append(p.writtenBuffer, []byte(InitialInput))
+	// 初期状態 (<?php\n) のサイズをスタックの底に積む。
+	p.sizeStack = []int64{int64(len(InitialInput))}
 }
 
 // WholeErrors ----------------------------------------
@@ -259,73 +334,80 @@ func (p *PHPExecuter) SetPhpExcutePath(phpPath string) {
 }
 
 func (p *PHPExecuter) Execute(showBuffer bool) (int, error) {
-	command := exec.Command(p.PhpPath, p.fp.Name())
-
-	buffer, err := command.StdoutPipe()
-	if err != nil {
-		return 0, err
+	// DetectFatalError が既に PHP を起動して stdout 新規分をキャッシュしていれば、
+	// 再起動せずにそれを流すだけで済む (= プロセス起動コストの半減)。
+	if p.cachedStdout != nil {
+		return p.consumeCachedStdout(showBuffer), nil
 	}
-	err = command.Start()
-	if err != nil {
-		return 0, err
-	}
-	var currentLine int
+	// キャッシュ無し (例: rollback 後のサイレント再走) は従来通り PHP を起動して
+	// stdout をストリーミングする。
+	return p.runAndStreamStdout(showBuffer)
+}
 
-	const ensureLength int = 4096
+func (p *PHPExecuter) consumeCachedStdout(showBuffer bool) int {
+	buf := p.cachedStdout
+	p.cachedStdout = nil
 
-	currentLine = 0
-	var outputSize = 0
+	written := buf.Len()
 
 	fmt.Print("\033[" + config.Blue + "m")
-	for {
-		readData := make([]byte, ensureLength)
-		n, err := buffer.Read(readData)
-		if (err != nil) && (err != io.EOF) {
-			fmt.Printf(err.Error())
-			readData = nil
-			break
-		}
-		if n == 0 {
-			readData = nil
-			break
-		}
-		// 正味のバッファを取り出す
-		//fmt.Printf("\r readData => %v \n", readData)
-		readData = readData[:n]
-
-		from := currentLine
-		to := currentLine + n
-		if (currentLine + n) >= p.previousLine {
-			if from < p.previousLine && p.previousLine <= to {
-				diff := p.previousLine - currentLine
-				tempSlice := readData[diff:]
-				// 出力内容の表示フラグがtrueの場合のみ
-				outputSize += len(tempSlice)
-				if showBuffer == true {
-					Catch(fmt.Fprintf(os.Stdout, string(tempSlice)))
-				}
-			} else {
-				// 出力内容の表示フラグがtrueの場合のみ
-				outputSize += len(readData)
-				if showBuffer == true {
-					Catch(fmt.Fprintf(os.Stdout, string(readData)))
-				}
-			}
-		}
-		currentLine += n
-		readData = nil
+	if showBuffer {
+		_, _ = buf.WriteTo(os.Stdout)
 	}
-	p.previousLine = currentLine
-	_ = command.Wait()
-	// 使用したメモリを開放してみる
-	//runtime.GC()
-	//debug.FreeOSMemory()
-	// コンソールのカラーをもとにもどす
-	fmt.Printf("\033[0m")
+	fmt.Print("\033[0m")
+
+	// previousLine は DetectFatalError 実行時の "skip 量" を維持しているので、
+	// 今回の新規分 written を足せばこの run 全体の総バイト数になる。
+	p.previousLine += written
 	p.ErrorBuffer = []byte{}
-	//// 再度新規pointerとしてokFileFpを開く
-	//pe.okFileFp, err = os.OpenFile(pe.okFile, os.O_RDWR, 0777)
-	return outputSize, nil
+	return written
+}
+
+func (p *PHPExecuter) runAndStreamStdout(showBuffer bool) (int, error) {
+	command := exec.Command(p.PhpPath, p.fp.Name())
+
+	stdout, err := command.StdoutPipe()
+	if err != nil {
+		return 0, err
+	}
+	if err = command.Start(); err != nil {
+		return 0, err
+	}
+
+	fmt.Print("\033[" + config.Blue + "m")
+
+	// 前回実行までに出力済みのバイトはスキップして、未出力分のみを
+	// 4KB の固定バッファでストリーミングする。
+	buf := make([]byte, 4096)
+
+	var skipped int64
+	if p.previousLine > 0 {
+		skipped, err = io.CopyN(io.Discard, stdout, int64(p.previousLine))
+		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+			fmt.Fprintln(os.Stderr, err.Error())
+			_ = command.Wait()
+			fmt.Print("\033[0m")
+			p.previousLine = int(skipped)
+			p.ErrorBuffer = []byte{}
+			return 0, nil
+		}
+	}
+
+	var dst io.Writer = io.Discard
+	if showBuffer {
+		dst = os.Stdout
+	}
+	written, copyErr := io.CopyBuffer(dst, stdout, buf)
+	if copyErr != nil {
+		fmt.Fprintln(os.Stderr, copyErr.Error())
+	}
+
+	_ = command.Wait()
+
+	fmt.Print("\033[0m")
+	p.previousLine = int(skipped + written)
+	p.ErrorBuffer = []byte{}
+	return int(written), nil
 }
 
 // DetectFatalError ----------------------------------------
@@ -350,24 +432,62 @@ func (p *PHPExecuter) DetectFatalError() (bool, error) {
 	p.IsPermissibleError = false
 	// 終了コードが不正な場合,FatalErrorを取得する
 	c := exec.Command(p.PhpPath, p.fp.Name())
-	buffer, err := c.StderrPipe()
+	stderrPipe, err := c.StderrPipe()
 	if err != nil {
 		fmt.Printf("err in DetectFatalError: %v\n", err)
-	}
-	// 戻り値自体がインターフェースである以上,*os.File型へは代入できない
-	// そのためどうしても具象型にしたい場合は型アサーションを使う
-	buffer, ok := buffer.(*os.File)
-	if ok != true {
-		panic(errors.New("failed to convert io.Reader to *os.File"))
-	}
-	_ = c.Start()
-	loadedByte, err := io.ReadAll(buffer)
-	if err != nil {
-		// 実行結果の出力, PHPのFatal Errorかどうか, Goのエラー
 		return false, err
-		//return []byte{}, true, err
 	}
+	// stdout も同時に拾うことで、後続の Execute が PHP を再起動せずに済むようにする。
+	stdoutPipe, err := c.StdoutPipe()
+	if err != nil {
+		fmt.Printf("err in DetectFatalError (stdout): %v\n", err)
+		return false, err
+	}
+	if err = c.Start(); err != nil {
+		return false, err
+	}
+
+	// stderr を別 goroutine で行単位スキャン (1 MiB 上限) し、parse error も走査。
+	const maxLine = 1 << 20
+	var collected bytes.Buffer
+	var matchedSyntax bool
+	var stderrWg sync.WaitGroup
+	stderrWg.Add(1)
+	go func() {
+		defer stderrWg.Done()
+		scanner := bufio.NewScanner(stderrPipe)
+		scanner.Buffer(make([]byte, 4096), maxLine)
+		for scanner.Scan() {
+			line := scanner.Bytes()
+			if !matchedSyntax && parseErrorRegex.Match(line) {
+				matchedSyntax = true
+			}
+			collected.Write(line)
+			collected.WriteByte('\n')
+		}
+		if scanErr := scanner.Err(); scanErr != nil {
+			fmt.Fprintln(os.Stderr, scanErr.Error())
+		}
+	}()
+
+	// stdout はメインスレッドで処理。
+	// previousLine 分は捨てて、新規分のみ cachedStdout に積む
+	// (後で Execute がそのまま再生する → PHP の二重起動を回避)。
+	var stdoutBuf bytes.Buffer
+	stdoutCopyBuf := make([]byte, 4096)
+	if p.previousLine > 0 {
+		_, _ = io.CopyN(io.Discard, stdoutPipe, int64(p.previousLine))
+	}
+	_, _ = io.CopyBuffer(&stdoutBuf, stdoutPipe, stdoutCopyBuf)
+
+	stderrWg.Wait()
 	_ = c.Wait()
+
+	// stderr の解釈は従来通り。cachedStdout は呼び出し側 (inputter) が Execute へ
+	// 進んだ場合のみ消費される。Rollback ルートでは無効化されるので問題ない。
+	p.cachedStdout = &stdoutBuf
+
+	loadedByte := collected.Bytes()
 
 	//fmt.Printf("ExitCode: %v\n", c.ProcessState.ExitCode())
 	if c.ProcessState.ExitCode() == 0 {
@@ -384,7 +504,7 @@ func (p *PHPExecuter) DetectFatalError() (bool, error) {
 		return false, nil
 	}
 	// エラー内容がシンタックスエラーなら許容する
-	if parseErrorRegex.MatchString(string(loadedByte)) {
+	if matchedSyntax {
 		p.IsPermissibleError = false
 	}
 	// シンタックスエラーのみ許容するが Fatal Error in PHP である
@@ -416,32 +536,31 @@ func (p *PHPExecuter) DetectFatalError() (bool, error) {
 func (p *PHPExecuter) WriteToFile(input string) int {
 	var size int
 	p.fp, _ = os.OpenFile(p.physicalPath, os.O_RDWR|os.O_CREATE, 0777)
-	// 追記前に直前の入力内容を保存
-	p.fp.Seek(0, 0)
-	p.writtenBuffer = append(p.writtenBuffer, []byte(input))
-	// 物理ファイルに書き込む
+	// 物理ファイルに追記する
 	_, _ = p.fp.Seek(0, io.SeekEnd)
 	size, _ = p.fp.WriteString(input)
+	// 追記後の累積バイト数だけスタックに積む (入力文字列のコピーは保持しない)。
+	prev := p.sizeStack[len(p.sizeStack)-1]
+	p.sizeStack = append(p.sizeStack, prev+int64(size))
 	p.fp.Close()
+	// PHP ソースが変わったので前回 run の stdout cache は捨てる。
+	p.cachedStdout = nil
 	return size
 }
 
 // Rollback ----------------------------------------
 // OkFileの中身をNgFileまるっとコピーする
 func (p *PHPExecuter) Rollback() int {
-	var temp = make([]byte, 0, 1024)
 	p.fp, _ = os.OpenFile(p.physicalPath, os.O_RDWR|os.O_CREATE, 0777)
-	// バッファのrollbackは<?phpを削除しないようにする
-	if len(p.writtenBuffer) > 1 {
-		p.writtenBuffer = p.writtenBuffer[:len(p.writtenBuffer)-1]
-		for _, v := range p.writtenBuffer {
-			temp = append(temp, v...)
-		}
-		// 前回入力時直前まで入力してた内容を取得する
-		p.fp.Seek(0, 0)
-		p.fp.Truncate(0)
-		p.fp.Write(temp)
+	// 底 (初期 <?php タグ) は残すため、エントリが 2 つ以上ある時のみ rollback。
+	if len(p.sizeStack) > 1 {
+		p.sizeStack = p.sizeStack[:len(p.sizeStack)-1]
+		newSize := p.sizeStack[len(p.sizeStack)-1]
+		_ = p.fp.Truncate(newSize)
 	}
 	p.fp.Close()
-	return len(p.writtenBuffer)
+	// ソースが切り詰められたので cache は捨てる。
+	// 次の Execute (rollback 経路) は cache 無しで PHP を実行する。
+	p.cachedStdout = nil
+	return len(p.sizeStack)
 }

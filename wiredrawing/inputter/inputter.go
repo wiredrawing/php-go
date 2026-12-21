@@ -6,9 +6,6 @@ import (
 	"phpgo/config"
 	. "phpgo/errorhandler"
 	"phpgo/wiredrawing"
-	"runtime"
-	//"runtime"
-	"runtime/debug"
 	"strings"
 )
 
@@ -105,7 +102,6 @@ func StandByInput(phpPath string, inputPrompt string, saveFileName string) (bool
 		inputText = strings.TrimRight(strings.TrimSpace(rawInputText), "\n")
 
 		if len(inputText) == 0 {
-			runtime.GC()
 			continue
 		}
 
@@ -200,8 +196,6 @@ func StandByInput(phpPath string, inputPrompt string, saveFileName string) (bool
 			//fmt.Print("\033[0m")
 			//php.IsPermissibleError = false
 			//prompt = fmt.Sprintf(" %s ", inputPrompt)
-			runtime.GC()
-			debug.FreeOSMemory()
 			continue
 		}
 
