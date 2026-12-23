@@ -1,0 +1,592 @@
+package tui
+
+import (
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+
+	"phpgo/runner"
+	"phpgo/wiredrawing/inputter"
+)
+
+func TestStreamFormatterUTF8CRLFAndBrackets(t *testing.T) {
+	f := &streamFormatter{}
+	var out strings.Builder
+
+	// UTF-8 マルチバイト文字・CRLF・各種ブラケットをバイト単位で分割して流す
+	input := []byte("日本語[0][red][\"key\"][日本語][][red[][a[b]]\r\n次の行")
+	for _, b := range input {
+		out.WriteString(f.Format(streamStdout, []byte{b}))
+	}
+	out.WriteString(f.Format(streamStderr, []byte("Warning: oops\r\n")))
+	out.WriteString(f.Format(streamStderr, []byte("Fatal error: boom")))
+	out.WriteString(f.Finish())
+
+	if !f.NeedsNewline() {
+		t.Fatal("expected NeedsNewline() == true")
+	}
+
+	raw := out.String()
+	plain := ansi.Strip(raw)
+	want := "日本語[0][red][\"key\"][日本語][][red[][a[b]]\n次の行Warning: oops\nFatal error: boom"
+	if plain != want {
+		t.Fatalf("plain text = %q, want %q (raw = %q)", plain, want, raw)
+	}
+	if !strings.Contains(raw, ansiYellow) || !strings.Contains(raw, ansiRed) {
+		t.Fatalf("expected stderr ANSI color codes in raw output: %q", raw)
+	}
+}
+
+func newTestSession(t *testing.T) *inputter.Session {
+	t.Helper()
+	s := runner.DefaultSettings()
+	s.Project = t.TempDir()
+	normalized, err := s.Normalized()
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := &inputter.Session{
+		Settings: normalized,
+		Mode:     "once",
+		Eval:     "code",
+	}
+	if err := session.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	return session
+}
+
+func TestLayoutModesGeometryAndViewDimensions(t *testing.T) {
+	// ParseLayout の検証
+	validCases := map[string]LayoutMode{
+		"":           LayoutLeftRight,
+		"left-right": LayoutLeftRight,
+		"lr":         LayoutLeftRight,
+		"horizontal": LayoutLeftRight,
+		"right-left": LayoutRightLeft,
+		"rl":         LayoutRightLeft,
+		"top-bottom": LayoutTopBottom,
+		"tb":         LayoutTopBottom,
+		"vertical":   LayoutTopBottom,
+		"bottom-top": LayoutBottomTop,
+		"bt":         LayoutBottomTop,
+	}
+	for input, want := range validCases {
+		got, err := ParseLayout(input)
+		if err != nil || got != want {
+			t.Fatalf("ParseLayout(%q) = (%v, %v), want (%v, nil)", input, got, err, want)
+		}
+	}
+	if _, err := ParseLayout("diagonal"); err == nil {
+		t.Fatal("expected error for invalid layout")
+	}
+
+	// 4パターンすべての幾何配置と View() の正確な幅・高さを検証
+	session := newTestSession(t)
+	layouts := []LayoutMode{LayoutLeftRight, LayoutRightLeft, LayoutTopBottom, LayoutBottomTop}
+	for _, layout := range layouts {
+		for _, cmdVisible := range []bool{false, true} {
+			app := New(session, Options{Layout: layout, RatioPct: 60})
+			app.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+			if cmdVisible {
+				app.showCommandBar(":")
+			}
+			g := app.Geometry()
+
+			switch layout {
+			case LayoutLeftRight:
+				if g.Editor.Y != g.Output.Y || g.Editor.X >= g.Output.X {
+					t.Fatalf("left-right invalid rects: ed=%+v out=%+v", g.Editor, g.Output)
+				}
+				if g.Editor.W != 60 || g.Output.W != 40 {
+					t.Fatalf("left-right 60%% ratio widths = (%d, %d), want (60, 40)", g.Editor.W, g.Output.W)
+				}
+			case LayoutRightLeft:
+				if g.Editor.Y != g.Output.Y || g.Output.X >= g.Editor.X {
+					t.Fatalf("right-left invalid rects: ed=%+v out=%+v", g.Editor, g.Output)
+				}
+				if g.Editor.W != 60 || g.Output.W != 40 {
+					t.Fatalf("right-left 60%% ratio widths = (%d, %d), want (60, 40)", g.Editor.W, g.Output.W)
+				}
+			case LayoutTopBottom:
+				if g.Editor.X != g.Output.X || g.Editor.Y >= g.Output.Y {
+					t.Fatalf("top-bottom invalid rects: ed=%+v out=%+v", g.Editor, g.Output)
+				}
+				if g.Editor.H+g.Output.H != g.BodyH {
+					t.Fatalf("top-bottom heights %d+%d != %d", g.Editor.H, g.Output.H, g.BodyH)
+				}
+			case LayoutBottomTop:
+				if g.Editor.X != g.Output.X || g.Output.Y >= g.Editor.Y {
+					t.Fatalf("bottom-top invalid rects: ed=%+v out=%+v", g.Editor, g.Output)
+				}
+				if g.Editor.H+g.Output.H != g.BodyH {
+					t.Fatalf("bottom-top heights %d+%d != %d", g.Editor.H, g.Output.H, g.BodyH)
+				}
+			}
+
+			view := app.View()
+			if !view.AltScreen || view.MouseMode != tea.MouseModeCellMotion {
+				t.Fatalf("expected AltScreen and MouseModeCellMotion, got %+v", view)
+			}
+			lines := strings.Split(view.Content, "\n")
+			if len(lines) != 30 {
+				t.Fatalf("layout=%s cmd=%v: line count = %d, want 30", layout, cmdVisible, len(lines))
+			}
+			for i, line := range lines {
+				if w := lipgloss.Width(line); w != 100 {
+					t.Fatalf("layout=%s cmd=%v line %d: visual width = %d, want 100 (line=%q)", layout, cmdVisible, i, w, ansi.Strip(line))
+				}
+			}
+		}
+	}
+}
+
+func TestTUILayoutAndRatioShortcutsAndCommands(t *testing.T) {
+	session := newTestSession(t)
+	app := New(session, Options{})
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+
+	if app.Layout() != LayoutLeftRight || app.RatioPct() != 50 {
+		t.Fatalf("initial layout=%v ratio=%d", app.Layout(), app.RatioPct())
+	}
+
+	// F4 で4パターン循環
+	expectedCycle := []LayoutMode{LayoutRightLeft, LayoutTopBottom, LayoutBottomTop, LayoutLeftRight}
+	for _, want := range expectedCycle {
+		app.Update(tea.KeyPressMsg{Code: tea.KeyF4})
+		if app.Layout() != want {
+			t.Fatalf("after F4: layout = %v, want %v", app.Layout(), want)
+		}
+	}
+
+	// 描画上も right-left で出力が左、入力が右に来ることを確認
+	app.Update(tea.KeyPressMsg{Code: tea.KeyF7}) // left-right -> right-left
+	if app.Layout() != LayoutRightLeft {
+		t.Fatalf("after F7: layout = %v, want right-left", app.Layout())
+	}
+	viewPlain := ansi.Strip(app.RenderContent())
+	lines := strings.Split(viewPlain, "\n")
+	topBorder := lines[1] // header は lines[0]
+	outIdx := strings.Index(topBorder, "実行結果")
+	edIdx := strings.Index(topBorder, "PHP ソース")
+	if outIdx < 0 || edIdx < 0 || outIdx >= edIdx {
+		t.Fatalf("expected output title left of editor title in right-left layout, got line: %q", topBorder)
+	}
+
+	// 比率調整ショートカット: Alt+= (+5%), Alt+- (-5%), F9 (reset 50%)
+	app.Update(tea.KeyPressMsg{Code: '=', Mod: tea.ModAlt})
+	if app.RatioPct() != 55 {
+		t.Fatalf("after Alt+=: ratio = %d, want 55", app.RatioPct())
+	}
+	app.Update(tea.KeyPressMsg{Code: '-', Mod: tea.ModAlt})
+	app.Update(tea.KeyPressMsg{Code: '-', Mod: tea.ModAlt})
+	if app.RatioPct() != 45 {
+		t.Fatalf("after Alt+- twice: ratio = %d, want 45", app.RatioPct())
+	}
+	app.Update(tea.KeyPressMsg{Code: tea.KeyF9})
+	if app.RatioPct() != 50 {
+		t.Fatalf("after F9: ratio = %d, want 50", app.RatioPct())
+	}
+
+	// コマンドによる配置・比率変更
+	app.handleCommand(":layout tb")
+	if app.Layout() != LayoutTopBottom {
+		t.Fatalf("after :layout tb: layout = %v", app.Layout())
+	}
+	app.handleCommand(":swap")
+	if app.Layout() != LayoutBottomTop {
+		t.Fatalf("after :swap: layout = %v", app.Layout())
+	}
+	app.handleCommand(":ratio 70")
+	if app.RatioPct() != 70 {
+		t.Fatalf("after :ratio 70: ratio = %d", app.RatioPct())
+	}
+	app.handleCommand(":ratio -15")
+	if app.RatioPct() != 55 {
+		t.Fatalf("after :ratio -15: ratio = %d", app.RatioPct())
+	}
+	app.handleCommand(":ratio reset")
+	if app.RatioPct() != 50 {
+		t.Fatalf("after :ratio reset: ratio = %d", app.RatioPct())
+	}
+	app.handleCommand(":set layout lr")
+	if app.Layout() != LayoutLeftRight {
+		t.Fatalf("after :set layout lr: layout = %v", app.Layout())
+	}
+
+	// 範囲外の比率指定はエラー表示になり変更されない
+	app.handleCommand(":ratio 95")
+	if app.RatioPct() != 50 {
+		t.Fatalf("invalid ratio should not mutate ratioPct, got %d", app.RatioPct())
+	}
+	if !strings.Contains(ansi.Strip(app.OutputText()), "20〜80") {
+		t.Fatalf("expected range error message, got %q", ansi.Strip(app.OutputText()))
+	}
+
+	// マウスクリックで配置に応じたペインへフォーカスが移ることを確認
+	app.handleCommand(":layout bt") // 上:出力 / 下:入力
+	g := app.Geometry()
+	app.Update(tea.MouseClickMsg{X: g.Output.X + 2, Y: g.Output.Y + 1, Button: tea.MouseLeft})
+	if app.focus != focusOutput {
+		t.Fatalf("expected focusOutput after clicking output pane in bottom-top layout")
+	}
+	app.Update(tea.MouseClickMsg{X: g.Editor.X + 2, Y: g.Editor.Y + 1, Button: tea.MouseLeft})
+	if app.focus != focusEditor {
+		t.Fatalf("expected focusEditor after clicking editor pane in bottom-top layout")
+	}
+}
+
+func TestCtrlEnterExecutesWhilePlainEnterInsertsNewline(t *testing.T) {
+	session := newTestSession(t)
+	app := New(session, Options{})
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+
+	var mu sync.Mutex
+	var execCount int
+	var gotCode string
+	app.execFn = func(s runner.Settings, code, mode string, out runner.Output, ctl *runner.Control) (runner.Result, error) {
+		mu.Lock()
+		execCount++
+		gotCode = code
+		mu.Unlock()
+		out.Stdout([]byte("ok\n"))
+		return runner.Result{ExitCode: 0, Runtime: "php", Target: s.Target, Duration: 10 * time.Millisecond}, nil
+	}
+
+	// 通常 Enter は改行挿入のみ（実行されない）
+	app.SetEditorText("echo 1;")
+	app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if app.IsRunning() {
+		t.Fatal("plain Enter should not execute code")
+	}
+	if !strings.Contains(app.EditorText(), "\n") {
+		t.Fatalf("plain Enter should insert newline, got %q", app.EditorText())
+	}
+
+	// Ctrl+Enter（ModCtrl + KeyEnter）は実行コマンドを返す
+	app.SetEditorText("echo 2;")
+	p, errCh := startHeadlessProgram(t, app)
+	p.Send(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModCtrl})
+
+	waitForCondition(t, 3*time.Second, func() bool {
+		_, st := app.Status()
+		return !app.IsRunning() && strings.Contains(st, "完了")
+	})
+
+	p.Send(tea.KeyPressMsg{Code: 'q', Mod: tea.ModCtrl})
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Program.Run returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Bubble Tea program to exit")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if execCount != 1 || gotCode != "echo 2;" {
+		t.Fatalf("execCount=%d gotCode=%q, want 1 and %q", execCount, gotCode, "echo 2;")
+	}
+}
+
+func startHeadlessProgram(t *testing.T, app *App) (*tea.Program, <-chan error) {
+	t.Helper()
+	p := tea.NewProgram(
+		app,
+		tea.WithInput(nil),
+		tea.WithOutput(io.Discard),
+		tea.WithoutSignalHandler(),
+	)
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := p.Run()
+		app.WaitStopOnExit()
+		errCh <- err
+	}()
+	p.Send(tea.WindowSizeMsg{Width: 120, Height: 32})
+	return p, errCh
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if check() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for condition")
+}
+
+func TestTUISplitLayoutExecutionFocusAndCommands(t *testing.T) {
+	session := newTestSession(t)
+	tmpSave := filepath.Join(t.TempDir(), "snippet.php")
+	app := New(session, Options{SaveFile: tmpSave})
+
+	var mu sync.Mutex
+	var gotCode, gotMode string
+	app.execFn = func(s runner.Settings, code, mode string, out runner.Output, ctl *runner.Control) (runner.Result, error) {
+		mu.Lock()
+		gotCode = code
+		gotMode = mode
+		mu.Unlock()
+		out.Stdout([]byte("結果: [0] => 日本語\r\n"))
+		out.Stderr([]byte("Notice: minor\n"))
+		return runner.Result{
+			ExitCode: 0,
+			Runtime:  "php",
+			Target:   s.Target,
+			Duration: 50 * time.Millisecond,
+		}, nil
+	}
+
+	// 左:エディタ / 右:出力の初期配置
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+	g := app.Geometry()
+	if g.Editor.W == 0 || g.Output.W == 0 || g.Editor.Y != g.Output.Y || g.Output.X <= g.Editor.X {
+		t.Fatalf("expected left-right split, got editor=%+v output=%+v", g.Editor, g.Output)
+	}
+
+	// Undo / Redo
+	app.SetEditorText("first")
+	app.SetEditorText(`echo "hello";`)
+	app.Update(tea.KeyPressMsg{Code: 'z', Mod: tea.ModCtrl})
+	if app.EditorText() != "first" {
+		t.Fatalf("after undo: got %q, want %q", app.EditorText(), "first")
+	}
+	app.Update(tea.KeyPressMsg{Code: 'y', Mod: tea.ModCtrl})
+	if app.EditorText() != `echo "hello";` {
+		t.Fatalf("after redo: got %q, want %q", app.EditorText(), `echo "hello";`)
+	}
+
+	// F6 でフォーカス切替（editor -> output -> editor）
+	app.Update(tea.KeyPressMsg{Code: tea.KeyF6})
+	if app.focus != focusOutput {
+		t.Fatalf("after F6: focus = %v, want focusOutput", app.focus)
+	}
+	app.Update(tea.KeyPressMsg{Code: tea.KeyF6})
+	if app.focus != focusEditor {
+		t.Fatalf("after second F6: focus = %v, want focusEditor", app.focus)
+	}
+
+	// F3 で eval モード切替
+	app.Update(tea.KeyPressMsg{Code: tea.KeyF3})
+	if app.session.Eval != "expression" {
+		t.Fatalf("after F3: eval = %q, want expression", app.session.Eval)
+	}
+	app.Update(tea.KeyPressMsg{Code: tea.KeyF3})
+	if app.session.Eval != "code" {
+		t.Fatalf("after second F3: eval = %q, want code", app.session.Eval)
+	}
+
+	// コマンドバー経由で :set timeout 45、:save、:clear-code、:load を実行
+	app.handleCommand(":set timeout 45")
+	if app.session.Settings.Timeout != 45 {
+		t.Fatalf("timeout = %d, want 45", app.session.Settings.Timeout)
+	}
+	app.handleCommand(":save")
+	app.handleCommand(":clear-code")
+	if app.EditorText() != "" {
+		t.Fatalf("editor should be empty after :clear-code, got %q", app.EditorText())
+	}
+	app.handleCommand(":load " + tmpSave)
+	if app.EditorText() != `echo "hello";` {
+		t.Fatalf("reloaded code = %q", app.EditorText())
+	}
+
+	// 未実行時の Ctrl+C では終了せずステータスに Ctrl+Q 案内を表示
+	_, cmd := app.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	if cmd != nil {
+		t.Fatal("idle Ctrl+C should not return quit cmd")
+	}
+	if _, st := app.Status(); !strings.Contains(st, "Ctrl+Q") {
+		t.Fatalf("expected Ctrl+Q hint in status, got %q", st)
+	}
+
+	// Bubble Tea プログラム上で F5 実行と Ctrl+Q 終了を確認
+	p, errCh := startHeadlessProgram(t, app)
+	p.Send(tea.KeyPressMsg{Code: tea.KeyF5})
+
+	waitForCondition(t, 3*time.Second, func() bool {
+		_, st := app.Status()
+		return !app.IsRunning() && strings.Contains(st, "完了")
+	})
+
+	// 出力が反映されるのを待って終了
+	p.Send(tea.KeyPressMsg{Code: 'q', Mod: tea.ModCtrl})
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Program.Run returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Bubble Tea program to exit")
+	}
+
+	plainOut := ansi.Strip(app.OutputText())
+	if !strings.Contains(plainOut, "結果: [0] => 日本語") || !strings.Contains(plainOut, "(php · local · 0.05s)") {
+		t.Fatalf("unexpected output text: %q", plainOut)
+	}
+	mu.Lock()
+	if gotCode != `echo "hello";` || gotMode != "code" {
+		t.Fatalf("exec args = (%q, %q)", gotCode, gotMode)
+	}
+	mu.Unlock()
+}
+
+func TestTUIStopRunningWithCtrlC(t *testing.T) {
+	session := newTestSession(t)
+	app := New(session, Options{})
+	app.SetEditorText(`sleep(30);`)
+
+	started := make(chan struct{})
+	app.execFn = func(s runner.Settings, code, mode string, out runner.Output, ctl *runner.Control) (runner.Result, error) {
+		close(started)
+		out.Stdout([]byte("working...\n"))
+		<-ctl.Done()
+		return runner.Result{
+			ExitCode: -1,
+			Reason:   ctl.Reason(),
+			Runtime:  "php",
+			Target:   s.Target,
+			Duration: 100 * time.Millisecond,
+		}, nil
+	}
+
+	p, errCh := startHeadlessProgram(t, app)
+	p.Send(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("execFn did not start")
+	}
+
+	// 実行中に Ctrl+C を押すと PHP だけが停止し、TUI は終了しない
+	time.Sleep(50 * time.Millisecond)
+	p.Send(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+
+	waitForCondition(t, 3*time.Second, func() bool {
+		_, st := app.Status()
+		return !app.IsRunning() && strings.Contains(st, "停止")
+	})
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("Ctrl+C while running should only stop execution, not exit (err=%v)", err)
+	default:
+	}
+
+	p.Send(tea.KeyPressMsg{Code: 'q', Mod: tea.ModCtrl})
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Program.Run returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Bubble Tea program to exit")
+	}
+
+	plainOut := ansi.Strip(app.OutputText())
+	if !strings.Contains(plainOut, "working...") || !strings.Contains(plainOut, "[停止しました]") {
+		t.Fatalf("unexpected stopped output: %q", plainOut)
+	}
+}
+
+func TestTUILocalRealPHPExecution(t *testing.T) {
+	phpBin := os.Getenv("PHP_BINARY")
+	if phpBin == "" {
+		p, err := exec.LookPath("php")
+		if err != nil {
+			t.Skip("PHP が見つからないためスキップ（PHP_BINARY で指定できます）")
+		}
+		phpBin = p
+	}
+
+	session := newTestSession(t)
+	session.Settings.PhpPath = phpBin
+	app := New(session, Options{})
+	app.SetEditorText("echo \"こんにちは\\n\";\nvar_dump(['key' => 42]);")
+
+	p, errCh := startHeadlessProgram(t, app)
+	p.Send(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModCtrl})
+
+	waitForCondition(t, 5*time.Second, func() bool {
+		_, st := app.Status()
+		return !app.IsRunning() && strings.Contains(st, "完了")
+	})
+
+	p.Send(tea.KeyPressMsg{Code: 'q', Mod: tea.ModCtrl})
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Program.Run returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Bubble Tea program to exit")
+	}
+
+	plainOut := ansi.Strip(app.OutputText())
+	if !strings.Contains(plainOut, "こんにちは") || !strings.Contains(plainOut, `["key"]`) || !strings.Contains(plainOut, "int(42)") {
+		t.Fatalf("unexpected real PHP output: %q", plainOut)
+	}
+}
+
+func TestOutputPaneIncrementalMatchesFullWrap(t *testing.T) {
+	full := strings.Join([]string{
+		"short line",
+		"very long ascii line 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+		ansiRed + "日本語を含む長い行テスト：全角文字とASCIIが混在した出力の折り返し検証" + ansiReset,
+		"",
+		"trailing without newline",
+	}, "\n")
+
+	for _, width := range []int{12, 20, 40, 80} {
+		wantLines := strings.Split(wrapOutputText(full, width), "\n")
+
+		// 任意チャンクサイズで分割して増分追記した結果が完全一致することを検証
+		for _, step := range []int{1, 3, 7, 19, len(full)} {
+			pane := newOutputPane(width, 5)
+			for i := 0; i < len(full); i += step {
+				end := i + step
+				if end > len(full) {
+					end = len(full)
+				}
+				pane.Append(full[i:end], true)
+			}
+			if pane.TotalLineCount() != len(wantLines) {
+				t.Fatalf("width=%d step=%d: TotalLineCount=%d, want %d", width, step, pane.TotalLineCount(), len(wantLines))
+			}
+			for idx, want := range wantLines {
+				if got := pane.lineAt(idx); got != want {
+					t.Fatalf("width=%d step=%d line %d: got %q, want %q", width, step, idx, got, want)
+				}
+			}
+		}
+
+		// 幅変更時に raw から正しく再折り返しされ、高さ変更のみでも壊れないことを検証
+		pane := newOutputPane(80, 4)
+		pane.SetContent(full)
+		pane.SetSize(width, 4, full)
+		pane.SetSize(width, 6, full)
+		if pane.TotalLineCount() != len(wantLines) {
+			t.Fatalf("after resize width=%d: TotalLineCount=%d, want %d", width, pane.TotalLineCount(), len(wantLines))
+		}
+		for idx, want := range wantLines {
+			if got := pane.lineAt(idx); got != want {
+				t.Fatalf("after resize width=%d line %d: got %q, want %q", width, idx, got, want)
+			}
+		}
+	}
+}

@@ -107,6 +107,10 @@ func initStdInput() {
 		return fmt.Fprintf(w, "\033[0m%d:>>> ", lnum+1)
 	})
 	ed.SubmitOnEnterWhen(func(lines []string, index int) bool {
+		// 「:」で始まる1行（:mode・:set など）はEnterだけで確定する
+		if len(lines) == 1 && strings.HasPrefix(lines[0], ":") {
+			return true
+		}
 		// strip input text.
 		var lineFeed = 0
 		var c = 0
@@ -252,7 +256,9 @@ type PHPExecuter struct {
 	// 物理ファイルへ書き込んだ直後の累積バイト数を積むスタック。
 	// Rollback 時に末尾を pop し、その手前の値まで Truncate するための位置情報。
 	// 入力文字列そのものは保持しない (ファイルに書き戻すのと同じ内容を二重に持たない)。
-	sizeStack    []int64
+	sizeStack []int64
+	// 各入力まで実行したときの標準出力バイト数を積むスタック (sizeStack と同じ深さ)。
+	offsetStack  []int
 	physicalPath string
 	// DetectFatalError が PHP を 1 度起動した際に拾った stdout の "新規分" を
 	// キャッシュしておくバッファ。続けて呼ばれる Execute が PHP を再起動せずに
@@ -262,29 +268,47 @@ type PHPExecuter struct {
 }
 
 func (p *PHPExecuter) InitDB() {
-	const InitialInput = "<?php" + "\n"
-	// sqliteの初期化R
 	path, err := os.UserHomeDir()
 	if err != nil {
 		log.Fatal(err)
 	}
-	// 物理ファイルの生成
-	var physicalFile = ".hidden.php"
-	var physicalPath = path + "/" + physicalFile
-	var physicalPointer *os.File = nil
-	var fileErr error = nil
+	p.InitWithPath(path + "/.hidden.php")
+}
+
+// InitWithPath は指定した物理ファイルパスで PHPExecuter を初期化する。
+func (p *PHPExecuter) InitWithPath(physicalPath string) {
+	const InitialInput = "<?php" + "\n"
 	p.physicalPath = physicalPath
-	physicalPointer, fileErr = os.Create(physicalPath)
+	physicalPointer, fileErr := os.Create(physicalPath)
 	Catch(fileErr)
 	p.fp = physicalPointer
 	// <?phpタグを記述
-	var e error = nil
-	_, e = p.fp.WriteString("<?php" + "\n")
+	_, e := p.fp.WriteString(InitialInput)
 	Catch(e)
 	e = p.fp.Close()
 	Catch(e)
 	// 初期状態 (<?php\n) のサイズをスタックの底に積む。
 	p.sizeStack = []int64{int64(len(InitialInput))}
+	p.offsetStack = []int{0}
+}
+
+// Clear は蓄積した入力を初期状態（<?php のみ）に戻す。
+func (p *PHPExecuter) Clear() {
+	const initialInput = "<?php\n"
+	fp, err := os.Create(p.physicalPath)
+	Catch(err)
+	_, err = fp.WriteString(initialInput)
+	Catch(err)
+	Catch(fp.Close())
+	p.sizeStack = []int64{int64(len(initialInput))}
+	p.offsetStack = []int{0}
+	p.previousLine = 0
+	p.cachedStdout = nil
+}
+
+// Save は蓄積した PHP コードを指定ファイルへ保存する。
+func (p *PHPExecuter) Save(fileName string) error {
+	return os.WriteFile(fileName, []byte(p.AccumulatedCode()), 0o644)
 }
 
 // WholeErrors ----------------------------------------
@@ -557,6 +581,12 @@ func (p *PHPExecuter) Rollback() int {
 		p.sizeStack = p.sizeStack[:len(p.sizeStack)-1]
 		newSize := p.sizeStack[len(p.sizeStack)-1]
 		_ = p.fp.Truncate(newSize)
+	}
+	if len(p.offsetStack) > len(p.sizeStack) {
+		p.offsetStack = p.offsetStack[:len(p.sizeStack)]
+	}
+	if len(p.offsetStack) == 0 {
+		p.offsetStack = []int{0}
 	}
 	p.fp.Close()
 	// ソースが切り詰められたので cache は捨てる。
