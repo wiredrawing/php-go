@@ -30,6 +30,9 @@ type ExecFunc func(s runner.Settings, code, mode string, out runner.Output, ctl 
 // ListContainersFunc は Docker コンテナ一覧取得関数の差し替えポイント（テスト用）。
 type ListContainersFunc func(s runner.Settings) ([]runner.Container, string, error)
 
+// ScanSymbolsFunc はプロジェクト／Laravel シンボル収集関数の差し替えポイント（テスト用）。
+type ScanSymbolsFunc func(s runner.Settings) (runner.ProjectSymbols, error)
+
 // Options は Bubble Tea TUI の起動オプション。
 type Options struct {
 	SaveFile string
@@ -110,6 +113,13 @@ type containersMsg struct {
 	err        error
 }
 
+type symbolsLoadedMsg struct {
+	key     string
+	symbols runner.ProjectSymbols
+	err     error
+	manual  bool
+}
+
 // App は Bubble Tea v2 ベースの分割レイアウト TUI モデル。
 // 既定は 左: PHP ソース入力エディタ / 右: 実行結果出力 で、
 // 4パターン（左右・左右反転・上下・上下反転）の配置変更と分割比率の調整に対応する。
@@ -118,6 +128,7 @@ type App struct {
 	saveFile   string
 	execFn     ExecFunc
 	listDockFn ListContainersFunc
+	scanSymFn  ScanSymbolsFunc
 
 	layout   LayoutMode
 	ratioPct int
@@ -141,8 +152,17 @@ type App struct {
 	lastEditorValue string
 
 	footerCacheWidth   int
+	footerCacheHeight  int
 	footerCacheRunning bool
 	footerCacheLine    string
+
+	highlightSrc   string
+	highlightLen   int
+	highlightLines phpHighlightLines
+
+	projectSymbols runner.ProjectSymbols
+	symbolsKey     string
+	comp           completionState
 
 	mu        sync.Mutex
 	running   bool
@@ -187,9 +207,12 @@ func New(session *inputter.Session, opts Options) *App {
 	ed.MaxWidth = 0
 	ed.Prompt = ""
 	edStyles := textarea.DefaultDarkStyles()
+	edStyles.Focused.Text = lipgloss.NewStyle()
 	edStyles.Focused.CursorLine = lipgloss.NewStyle()
 	edStyles.Focused.LineNumber = styleGray
 	edStyles.Focused.CursorLineNumber = styleCyan
+	edStyles.Blurred.Text = lipgloss.NewStyle()
+	edStyles.Blurred.CursorLine = lipgloss.NewStyle()
 	edStyles.Blurred.LineNumber = styleGray
 	edStyles.Blurred.CursorLineNumber = styleGray
 	edStyles.Focused.Placeholder = styleGray
@@ -212,6 +235,7 @@ func New(session *inputter.Session, opts Options) *App {
 		saveFile:    saveFile,
 		execFn:      runner.Execute,
 		listDockFn:  runner.ListContainers,
+		scanSymFn:   runner.ScanProjectSymbols,
 		layout:      opts.Layout,
 		ratioPct:    ratioPct,
 		width:       120,
@@ -223,6 +247,13 @@ func New(session *inputter.Session, opts Options) *App {
 		statusText:  "待機中",
 		statusColor: "gray",
 	}
+	// ローカルプロジェクトは起動直後から即座に補完できるよう軽量スキャンを行う
+	if session.Settings.Target == "local" {
+		if sym, err := a.scanSymFn(session.Settings); err == nil {
+			a.projectSymbols = sym
+			a.symbolsKey = a.currentSymbolsKey()
+		}
+	}
 	a.relayout()
 	a.showWelcome()
 	return a
@@ -230,6 +261,9 @@ func New(session *inputter.Session, opts Options) *App {
 
 // Init は Bubble Tea 起動時の初期コマンドを返す。
 func (a *App) Init() tea.Cmd {
+	if a.symbolsKey != a.currentSymbolsKey() {
+		return tea.Batch(textarea.Blink, a.loadSymbolsCmd(false))
+	}
 	return textarea.Blink
 }
 
@@ -274,9 +308,21 @@ func (a *App) EditorText() string {
 
 // SetEditorText は入力エディタの文字列を置き換える。
 func (a *App) SetEditorText(s string) {
+	a.comp.close()
 	a.pushUndoSnapshot()
 	a.editor.SetValue(s)
 	a.lastEditorValue = a.editor.Value()
+}
+
+// SetProjectSymbols はテスト等でプロジェクト補完シンボルを直接設定する。
+func (a *App) SetProjectSymbols(sym runner.ProjectSymbols) {
+	a.projectSymbols = sym
+	a.symbolsKey = a.currentSymbolsKey()
+}
+
+// ProjectSymbols は現在読み込まれているプロジェクト補完シンボルを返す。
+func (a *App) ProjectSymbols() runner.ProjectSymbols {
+	return a.projectSymbols
 }
 
 // OutputText は現在の出力ペインの生文字列（ANSI 含む）を返す。
@@ -302,6 +348,7 @@ func (a *App) Status() (string, string) {
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
+		a.comp.close()
 		a.width = msg.Width
 		a.height = msg.Height
 		a.relayout()
@@ -360,7 +407,28 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.setStatus("cyan", fmt.Sprintf("コンテナ %d 件", len(msg.containers)))
 		return a, nil
 
+	case symbolsLoadedMsg:
+		if msg.key != a.currentSymbolsKey() {
+			return a, nil
+		}
+		if msg.err != nil {
+			if msg.manual {
+				a.setOutputError(fmt.Sprintf("シンボル取得に失敗しました: %v", msg.err))
+			}
+			return a, nil
+		}
+		a.projectSymbols = msg.symbols
+		a.symbolsKey = msg.key
+		if a.comp.open {
+			a.refreshCompletion(a.comp.manual)
+		}
+		if msg.manual {
+			a.showSymbols()
+		}
+		return a, nil
+
 	case tea.PasteMsg:
+		a.comp.close()
 		if a.cmdVisible {
 			var cmd tea.Cmd
 			a.cmdInput, cmd = a.cmdInput.Update(msg)
@@ -394,6 +462,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.Button != tea.MouseLeft {
 			return a, nil
 		}
+		a.comp.close()
 		if a.cmdVisible && m.Y == a.geom.BodyY+a.geom.BodyH {
 			a.setFocus(focusCommand)
 			return a, nil
@@ -501,6 +570,7 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	// グローバルショートカット
 	if isRunKey(msg) {
+		a.comp.close()
 		return a, a.startRunCmd()
 	}
 
@@ -508,6 +578,10 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+c":
 		if a.IsRunning() {
 			a.stopRun()
+			return a, nil
+		}
+		if a.comp.open {
+			a.comp.close()
 			return a, nil
 		}
 		a.setStatus("yellow", "終了は Ctrl+Q / F10")
@@ -518,6 +592,10 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			a.stopRun()
 			return a, nil
 		}
+		if a.focus == focusEditor && a.comp.open {
+			a.comp.close()
+			return a, nil
+		}
 		if a.focus == focusOutput {
 			a.setFocus(focusEditor)
 			return a, nil
@@ -525,10 +603,12 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case "f6", "shift+tab":
+		a.comp.close()
 		a.toggleFocus()
 		return a, nil
 
 	case "f2":
+		a.comp.close()
 		a.showCommandBar(":")
 		return a, textinput.Blink
 
@@ -537,10 +617,12 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case "f4":
+		a.comp.close()
 		a.cycleLayout()
 		return a, nil
 
 	case "f7":
+		a.comp.close()
 		a.swapLayout()
 		return a, nil
 
@@ -549,14 +631,17 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case "f9", "alt+0":
+		a.comp.close()
 		a.setRatio(DefaultRatioPct)
 		return a, nil
 
 	case "alt+-", "alt+[":
+		a.comp.close()
 		a.adjustRatio(-RatioStepPct)
 		return a, nil
 
 	case "alt+=", "alt++", "alt+]":
+		a.comp.close()
 		a.adjustRatio(RatioStepPct)
 		return a, nil
 	}
@@ -591,6 +676,30 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	// 入力エディタにフォーカスがある場合
+	// Ctrl+Space（一部端末では ctrl+@）で手動補完ポップアップを開く
+	if keyStr == "ctrl+space" || keyStr == "ctrl+@" || (msg.Key().Code == tea.KeySpace && msg.Key().Mod.Contains(tea.ModCtrl)) {
+		a.refreshCompletion(true)
+		if !a.comp.open {
+			a.setStatus("gray", "補完候補が見つかりません")
+		}
+		return a, nil
+	}
+
+	// 補完ポップアップ表示中の選択・確定操作
+	if a.comp.open {
+		switch keyStr {
+		case "down", "ctrl+n":
+			a.comp.move(1)
+			return a, nil
+		case "up", "ctrl+p":
+			a.comp.move(-1)
+			return a, nil
+		case "tab", "enter", "kpenter":
+			a.acceptCompletion()
+			return a, nil
+		}
+	}
+
 	switch keyStr {
 	case "tab":
 		a.pushUndoSnapshot()
@@ -598,12 +707,15 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.lastEditorValue = a.editor.Value()
 		return a, nil
 	case "ctrl+z":
+		a.comp.close()
 		a.undo()
 		return a, nil
 	case "ctrl+y":
+		a.comp.close()
 		a.redo()
 		return a, nil
 	case "ctrl+v":
+		a.comp.close()
 		if text := a.pasteClipboard(); text != "" {
 			a.pushUndoSnapshot()
 			normalized := string(normalizeLineEndings([]byte(text)))
@@ -614,12 +726,24 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 
+	navOnly := isEditorNavOnlyKey(keyStr)
+	if navOnly {
+		a.comp.close()
+	}
+
 	var cmd tea.Cmd
 	a.editor, cmd = a.editor.Update(msg)
-	if !isEditorNavOnlyKey(keyStr) {
+	if !navOnly {
 		after := a.editor.Value()
 		if after != a.lastEditorValue {
 			a.recordUndo(a.lastEditorValue, after)
+			if a.editor.HasSelection() {
+				a.comp.close()
+			} else {
+				a.refreshCompletion(false)
+			}
+		} else if a.comp.open {
+			a.comp.close()
 		}
 	}
 	return a, cmd
@@ -844,12 +968,18 @@ func (a *App) showWelcome() {
 		fmt.Sprintf("  場所:       %s", a.session.ProjectLabel()),
 		fmt.Sprintf("  環境:       %s  (eval: %s)", styleCyan.Render(a.session.RuntimeLabel()), styleYellow.Render(a.session.Eval)),
 		fmt.Sprintf("  パネル配置: %s  (入力 %d%% : 出力 %d%%)", styleCyan.Render(a.layout.Label()), a.ratioPct, 100-a.ratioPct),
+	}
+	if len(a.projectSymbols.Classes) > 0 {
+		lines = append(lines, fmt.Sprintf("  補完候補:   %s（:symbols で一覧表示 / 再読込）",
+			styleGreen.Render(fmt.Sprintf("%d クラス検出", len(a.projectSymbols.Classes)))))
+	}
+	lines = append(lines,
 		"",
 		styleGray.Render("入力エディタに PHP コードを入力し、Ctrl+Enter（または F5 / Ctrl+R / Alt+Enter）で実行します。"),
-		styleGray.Render("Enter 単体で改行し、実行のたびに新しい PHP プロセスでコード全体を実行します（once 方式）。"),
+		styleGray.Render("入力中に補完候補を自動表示します（Ctrl+Space で手動表示 / ↑↓選択・Tab or Enter 確定・Esc 閉じる）。"),
 		styleGray.Render("F4 でパネル配置切替（左右/左右反転/上下/上下反転）、F7 で入替、Alt+- / Alt+= で比率調整できます。"),
-		styleGray.Render("F2（または出力ペインで :）で :layout / :ratio / :set / :config / :containers / :save / :load を実行できます。"),
-	}
+		styleGray.Render("F2（または出力ペインで :）で :layout / :ratio / :set / :config / :symbols / :containers / :save / :load を実行できます。"),
+	)
 	a.setOutputContent(strings.Join(lines, "\n"), true)
 }
 
@@ -1032,13 +1162,25 @@ func (a *App) handleCommand(line string) tea.Cmd {
 	case ":config", ":settings":
 		a.showConfig()
 	case ":set":
-		a.handleSetCommand(trimmed)
+		return a.handleSetCommand(trimmed)
+	case ":symbols":
+		if len(fields) >= 2 && (strings.EqualFold(fields[1], "reload") || strings.EqualFold(fields[1], "refresh")) {
+			a.setOutputContent(styleGray.Render("プロジェクトの補完シンボルを再スキャンしています..."), true)
+			a.setStatus("yellow", "シンボル取得中...")
+			return a.loadSymbolsCmd(true)
+		}
+		if a.symbolsKey != a.currentSymbolsKey() {
+			a.setOutputContent(styleGray.Render("プロジェクトの補完シンボルをスキャンしています..."), true)
+			a.setStatus("yellow", "シンボル取得中...")
+			return a.loadSymbolsCmd(true)
+		}
+		a.showSymbols()
 	case ":eval":
 		if len(fields) == 1 {
 			a.setOutputInfo(fmt.Sprintf("現在の eval モード: %s（code / expression）", styleYellow.Render(a.session.Eval)))
 			return nil
 		}
-		a.applySetting("eval", fields[1])
+		return a.applySetting("eval", fields[1])
 	case ":layout":
 		if len(fields) == 1 {
 			a.setOutputInfo(fmt.Sprintf(
@@ -1140,39 +1282,40 @@ func (a *App) handleRatioArg(arg string) {
 	a.setRatio(val)
 }
 
-func (a *App) handleSetCommand(trimmed string) {
+func (a *App) handleSetCommand(trimmed string) tea.Cmd {
 	rest := strings.TrimSpace(strings.TrimPrefix(trimmed, ":set"))
 	if rest == "" {
 		a.showConfig()
-		return
+		return nil
 	}
 	key, value, _ := strings.Cut(rest, " ")
 	value = unquoteArg(strings.TrimSpace(value))
 	switch key {
 	case "mode":
 		a.setOutputWarning("TUI モードでは実行方式は once に固定されています。")
-		return
+		return nil
 	case "layout":
 		l, err := ParseLayout(value)
 		if err != nil {
 			a.setOutputError(err.Error())
-			return
+			return nil
 		}
 		a.setLayout(l)
 		a.showConfig()
-		return
+		return nil
 	case "ratio":
 		a.handleRatioArg(value)
-		return
+		return nil
 	}
-	a.applySetting(key, value)
+	return a.applySetting(key, value)
 }
 
-func (a *App) applySetting(key, value string) {
+func (a *App) applySetting(key, value string) tea.Cmd {
+	prevKey := a.currentSymbolsKey()
 	notices, err := a.session.SetWithNotices(key, value)
 	if err != nil {
 		a.setOutputError(err.Error())
-		return
+		return nil
 	}
 	a.session.Mode = "once"
 
@@ -1191,6 +1334,20 @@ func (a *App) applySetting(key, value string) {
 	b.WriteString(a.formatConfigText())
 	a.setOutputContent(b.String(), true)
 	a.setStatus("green", fmt.Sprintf("%s を更新", key))
+
+	if a.currentSymbolsKey() != prevKey {
+		a.projectSymbols = runner.ProjectSymbols{}
+		a.symbolsKey = ""
+		if a.session.Settings.Target == "local" {
+			if sym, scanErr := a.scanSymFn(a.session.Settings); scanErr == nil {
+				a.projectSymbols = sym
+				a.symbolsKey = a.currentSymbolsKey()
+			}
+			return nil
+		}
+		return a.loadSymbolsCmd(false)
+	}
+	return nil
 }
 
 func (a *App) formatConfigText() string {
@@ -1227,12 +1384,14 @@ func (a *App) showCommandHelp() {
 		"  " + styleYellow.Render("F8") + "                                    実行結果ペインをクリア",
 		"  " + styleYellow.Render("Ctrl+Q / F10") + "                          TUI を終了",
 		"  " + styleYellow.Render("Ctrl+Z / Ctrl+Y / Ctrl+V") + "              元に戻す / やり直し / 貼り付け（ソース入力）",
+		"  " + styleYellow.Render("Ctrl+Space") + "                            入力補完候補を表示（↑↓選択 / Tab・Enter確定 / Esc閉じる）",
 		"",
 		styleBrand.Render("[コマンド一覧 (F2)]"),
 		"  " + styleCyan.Render(":layout [配置]") + "           パネル配置を表示・変更（left-right / right-left / top-bottom / bottom-top / next）",
 		"  " + styleCyan.Render(":swap") + "                    入力と出力パネルの位置を入替",
 		"  " + styleCyan.Render(":ratio [20-80|+N|-N|reset]") + " 入力パネルの比率を表示・変更",
 		"  " + styleCyan.Render(":config") + "                  現在の設定を表示",
+		"  " + styleCyan.Render(":symbols [reload]") + "        検出済みの補完シンボル（Model / Controller / Request 等）を表示・再読込",
 		"  " + styleCyan.Render(":set <項目> <値>") + "         設定を変更（例: :set target docker / :set layout top-bottom）",
 		"                           項目: layout, ratio, target, project, runtime, bootstrap, autoload,",
 		"                                 timeout, output-limit, php, wsl-distro, wsl-php, docker-host,",
@@ -1308,7 +1467,8 @@ func (a *App) RenderContent() string {
 		outTitle = fmt.Sprintf("実行結果 (%d%%)", int(a.output.ScrollPercent()*100))
 	}
 
-	edBox := renderTitledBox(edTitle, a.editor.View(), a.geom.Editor.W, a.geom.Editor.H, a.focus == focusEditor)
+	edContent, cursorPos := a.renderEditorViewWithCursor()
+	edBox := renderTitledBox(edTitle, edContent, a.geom.Editor.W, a.geom.Editor.H, a.focus == focusEditor)
 	outBox := renderTitledBox(outTitle, a.output.View(), a.geom.Output.W, a.geom.Output.H, a.focus == focusOutput)
 
 	var body string
@@ -1328,11 +1488,18 @@ func (a *App) RenderContent() string {
 
 	footer := a.renderFooter()
 
+	var screen string
 	if a.cmdVisible {
 		cmdBar := a.renderCommandBar()
-		return joinStacked(header, body, cmdBar, footer)
+		screen = joinStacked(header, body, cmdBar, footer)
+	} else {
+		screen = joinStacked(header, body, footer)
 	}
-	return joinStacked(header, body, footer)
+
+	if a.focus == focusEditor && !a.cmdVisible && a.comp.open {
+		screen = overlayCompletionPopup(screen, a.geom, cursorPos, &a.comp, a.isLaravelMode())
+	}
+	return screen
 }
 
 // View は現在の Bubble Tea v2 画面ビューを返す。
@@ -1342,6 +1509,220 @@ func (a *App) View() tea.View {
 	v.MouseMode = tea.MouseModeCellMotion
 	v.WindowTitle = "phpgo TUI"
 	return v
+}
+
+func (a *App) isLaravelMode() bool {
+	if runner.ResolveRuntime(a.session.Settings) == "laravel" {
+		return true
+	}
+	if a.session.Settings.Runtime != "php" && a.projectSymbols.IsLaravel {
+		return true
+	}
+	return false
+}
+
+func (a *App) currentSymbolsKey() string {
+	return a.session.Settings.Key() + "|" + a.session.Settings.Runtime
+}
+
+func (a *App) loadSymbolsCmd(manual bool) tea.Cmd {
+	settings := a.session.Settings
+	key := a.currentSymbolsKey()
+	scanFn := a.scanSymFn
+	return func() tea.Msg {
+		sym, err := scanFn(settings)
+		return symbolsLoadedMsg{
+			key:     key,
+			symbols: sym,
+			err:     err,
+			manual:  manual,
+		}
+	}
+}
+
+func (a *App) showSymbols() {
+	var b strings.Builder
+	title := "[補完シンボル一覧]"
+	if a.isLaravelMode() {
+		title = "[Laravel 補完シンボル一覧]"
+	}
+	b.WriteString(styleBrand.Render(title) + "\n")
+	if len(a.projectSymbols.Classes) == 0 {
+		b.WriteString(styleGray.Render("  プロジェクト固有のクラスは見つかりませんでした（PHP 標準・Laravel 組み込み候補は利用できます）。\n"))
+		b.WriteString(styleGray.Render("  :symbols reload で再スキャンできます。"))
+		a.setOutputContent(b.String(), true)
+		a.setStatus("gray", "プロジェクトシンボル 0 件")
+		return
+	}
+
+	categoryOrder := []struct {
+		key   string
+		label string
+	}{
+		{"model", "Models"},
+		{"controller", "Controllers"},
+		{"request", "Requests"},
+		{"resource", "Resources"},
+		{"service", "Services"},
+		{"job", "Jobs"},
+		{"event", "Events"},
+		{"listener", "Listeners"},
+		{"policy", "Policies"},
+		{"mail", "Mail"},
+		{"notification", "Notifications"},
+		{"command", "Commands"},
+		{"middleware", "Middleware"},
+		{"rule", "Rules"},
+		{"provider", "Providers"},
+		{"facade", "Facades"},
+		{"enum", "Enums"},
+		{"interface", "Interfaces"},
+		{"trait", "Traits"},
+		{"class", "Classes"},
+	}
+
+	grouped := make(map[string][]runner.SymbolClass)
+	for _, cls := range a.projectSymbols.Classes {
+		grouped[cls.Category] = append(grouped[cls.Category], cls)
+	}
+	for _, cat := range categoryOrder {
+		list := grouped[cat.key]
+		if len(list) == 0 {
+			continue
+		}
+		b.WriteString("\n" + styleCyan.Render(fmt.Sprintf("%s (%d)", cat.label, len(list))) + "\n")
+		for _, cls := range list {
+			b.WriteString(fmt.Sprintf("  %s %s\n",
+				styleWhite.Render(fmt.Sprintf("%-26s", cls.Name)),
+				styleGray.Render(cls.FQCN),
+			))
+		}
+	}
+	b.WriteString("\n" + styleGray.Render(":symbols reload で再スキャン / Ctrl+Space で補完候補を手動表示できます。"))
+	a.setOutputContent(b.String(), true)
+	a.setStatus("cyan", fmt.Sprintf("シンボル %d 件", len(a.projectSymbols.Classes)))
+}
+
+func (a *App) ensureHighlightCache() {
+	edLen := a.editor.Length()
+	if edLen == 0 {
+		a.highlightSrc = ""
+		a.highlightLen = 0
+		a.highlightLines = tokenizePHP("")
+		return
+	}
+	if edLen != a.highlightLen {
+		a.lastEditorValue = a.editor.Value()
+	}
+	if a.highlightSrc != a.lastEditorValue || a.highlightLen != edLen {
+		a.highlightSrc = a.lastEditorValue
+		a.highlightLen = edLen
+		a.highlightLines = tokenizePHP(a.highlightSrc)
+	}
+}
+
+func (a *App) refreshCompletion(manual bool) {
+	if a.focus != focusEditor || a.cmdVisible {
+		a.comp.close()
+		return
+	}
+	a.ensureHighlightCache()
+	row := a.editor.Line()
+	col := a.editor.Column()
+	ctx, items := buildCompletions(
+		a.highlightSrc,
+		a.highlightLines,
+		row,
+		col,
+		manual,
+		a.isLaravelMode(),
+		a.projectSymbols,
+	)
+	if len(items) == 0 {
+		a.comp.close()
+		return
+	}
+	prevLabel := ""
+	if prev, ok := a.comp.current(); ok {
+		prevLabel = prev.Label
+	}
+	a.comp.open = true
+	a.comp.manual = manual
+	a.comp.items = items
+	a.comp.replaceStart = ctx.replaceStart
+	a.comp.replaceEnd = ctx.replaceEnd
+	a.comp.prefix = ctx.prefix
+	a.comp.selected = 0
+	a.comp.scrollTop = 0
+	if prevLabel != "" {
+		for i, it := range items {
+			if it.Label == prevLabel {
+				a.comp.selected = i
+				break
+			}
+		}
+	}
+	a.comp.ensureVisible()
+}
+
+func (a *App) acceptCompletion() {
+	item, ok := a.comp.current()
+	if !ok {
+		a.comp.close()
+		return
+	}
+	replaceLen := a.comp.replaceEnd - a.comp.replaceStart
+	if replaceLen < 0 {
+		replaceLen = 0
+	}
+
+	insertText := item.InsertText
+	a.ensureHighlightCache()
+	row := a.editor.Line()
+	col := a.editor.Column()
+	if row >= 0 && row < len(a.highlightLines.runes) && col < len(a.highlightLines.runes[row]) {
+		if a.highlightLines.runes[row][col] == '(' {
+			insertText = strings.TrimSuffix(insertText, "()")
+			insertText = strings.TrimSuffix(insertText, "(")
+		}
+	}
+
+	a.pushUndoSnapshot()
+	a.editor.ClearSelection()
+	bs := tea.KeyPressMsg{Code: tea.KeyBackspace}
+	for i := 0; i < replaceLen; i++ {
+		a.editor, _ = a.editor.Update(bs)
+	}
+	a.editor.InsertString(insertText)
+	a.editor, _ = a.editor.Update(nil)
+	a.lastEditorValue = a.editor.Value()
+
+	if item.KeepOpen {
+		a.refreshCompletion(true)
+	} else {
+		a.comp.close()
+	}
+}
+
+func (a *App) renderEditorView() string {
+	v, _ := a.renderEditorViewWithCursor()
+	return v
+}
+
+func (a *App) renderEditorViewWithCursor() (string, editorCursorPos) {
+	edLen := a.editor.Length()
+	if edLen == 0 {
+		a.highlightSrc = ""
+		a.highlightLen = 0
+		a.highlightLines = phpHighlightLines{}
+		digits := len(strconv.Itoa(a.editor.MaxHeight))
+		if digits < 1 {
+			digits = 1
+		}
+		return a.editor.View(), editorCursorPos{X: digits + 2, Y: 0, Valid: true}
+	}
+	a.ensureHighlightCache()
+	return highlightEditorView(a.editor.View(), a.editor, a.highlightLines)
 }
 
 func (a *App) renderHeader() string {
@@ -1370,30 +1751,39 @@ func (a *App) renderCommandBar() string {
 
 func (a *App) renderFooter() string {
 	running := a.IsRunning()
-	if a.footerCacheLine != "" && a.footerCacheWidth == a.geom.TotalW && a.footerCacheRunning == running {
+	if a.footerCacheLine != "" &&
+		a.footerCacheWidth == a.geom.TotalW &&
+		a.footerCacheHeight == a.geom.FooterH &&
+		a.footerCacheRunning == running {
 		return a.footerCacheLine
 	}
-	stopStyle := styleBadgeNormal
-	if running {
-		stopStyle = styleBadgeStopActive
+	items := make([]footerItem, len(defaultFooterSpecs))
+	for i, sp := range defaultFooterSpecs {
+		st := styleBadgeNormal
+		switch sp.role {
+		case footerRolePrimary:
+			st = styleBadgePrimary
+		case footerRoleStop:
+			if running {
+				st = styleBadgeStopActive
+			}
+		}
+		items[i] = footerItem{
+			style: st,
+			key:   sp.key,
+			desc:  sp.desc,
+		}
 	}
-	parts := []string{
-		formatBadge(styleBadgePrimary, "Ctrl+Enter/F5", "実行"),
-		formatBadge(stopStyle, "Ctrl+C/Esc", "停止"),
-		formatBadge(styleBadgeNormal, "F6/Shift+Tab", "切替"),
-		formatBadge(styleBadgeNormal, "F4", "配置"),
-		formatBadge(styleBadgeNormal, "F7", "入替"),
-		formatBadge(styleBadgeNormal, "Alt+-/=", "比率"),
-		formatBadge(styleBadgeNormal, "F2", "コマンド"),
-		formatBadge(styleBadgeNormal, "F3", "eval"),
-		formatBadge(styleBadgeNormal, "F8", "クリア"),
-		formatBadge(styleBadgeNormal, "Ctrl+Q/F10", "終了"),
+	maxTiers := a.geom.FooterH / 2
+	if maxTiers < 1 {
+		maxTiers = 1
 	}
-	line := fitSingleLine(" "+strings.Join(parts, " "), a.geom.TotalW)
+	block := renderFooterBlock(items, a.geom.TotalW, maxTiers)
 	a.footerCacheWidth = a.geom.TotalW
+	a.footerCacheHeight = a.geom.FooterH
 	a.footerCacheRunning = running
-	a.footerCacheLine = line
-	return line
+	a.footerCacheLine = block
+	return block
 }
 
 func unquoteArg(v string) string {

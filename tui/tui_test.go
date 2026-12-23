@@ -590,3 +590,151 @@ func TestOutputPaneIncrementalMatchesFullWrap(t *testing.T) {
 		}
 	}
 }
+
+func visualIndexOf(plainLine, substr string) int {
+	byteIdx := strings.Index(plainLine, substr)
+	if byteIdx < 0 {
+		return -1
+	}
+	return lipgloss.Width(plainLine[:byteIdx])
+}
+
+func TestFooterCenteredUnderCommandAndMultiTierWrapping(t *testing.T) {
+	// バッジの描画幅が footerColumnWidth の前提と一致していることを検証
+	for _, st := range []lipgloss.Style{styleBadgePrimary, styleBadgeStopActive, styleBadgeNormal} {
+		for _, sp := range defaultFooterSpecs {
+			gotW := lipgloss.Width(st.Render(sp.key))
+			wantW := displayWidth(sp.key) + footerBadgePadding
+			if gotW != wantW {
+				t.Fatalf("badge width for %q = %d, want %d", sp.key, gotW, wantW)
+			}
+		}
+	}
+
+	session := newTestSession(t)
+
+	// 幅ごとに段数・全項目表示・中央揃え・画面寸法を検証
+	cases := []struct {
+		name        string
+		width       int
+		height      int
+		wantFooterH int
+	}{
+		{name: "wide_120", width: 120, height: 32, wantFooterH: 2},
+		{name: "compact_100", width: 100, height: 30, wantFooterH: 2},
+		{name: "narrow_80", width: 80, height: 24, wantFooterH: 4},
+		{name: "narrow_60", width: 60, height: 24, wantFooterH: 4},
+		{name: "narrow_40", width: 40, height: 24, wantFooterH: 6},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app := New(session, Options{})
+			app.Update(tea.WindowSizeMsg{Width: tc.width, Height: tc.height})
+
+			g := app.Geometry()
+			if g.FooterH != tc.wantFooterH {
+				t.Fatalf("width=%d: FooterH = %d, want %d", tc.width, g.FooterH, tc.wantFooterH)
+			}
+
+			lines := strings.Split(app.RenderContent(), "\n")
+			if len(lines) != tc.height {
+				t.Fatalf("line count = %d, want %d", len(lines), tc.height)
+			}
+			for i, line := range lines {
+				if w := lipgloss.Width(line); w != tc.width {
+					t.Fatalf("line %d: visual width = %d, want %d (line=%q)", i, w, tc.width, ansi.Strip(line))
+				}
+			}
+
+			footerLines := lines[len(lines)-g.FooterH:]
+			plainFooter := make([]string, len(footerLines))
+			for i, fl := range footerLines {
+				plainFooter[i] = ansi.Strip(fl)
+			}
+
+			// 全コマンドがキー行に存在し、その直下の意味行に中央揃えで対応する意味が配置されていることを確認
+			for _, sp := range defaultFooterSpecs {
+				found := false
+				for tier := 0; tier < len(plainFooter); tier += 2 {
+					keyRow := plainFooter[tier]
+					descRow := plainFooter[tier+1]
+					keyX := visualIndexOf(keyRow, sp.key)
+					if keyX < 0 {
+						continue
+					}
+					descX := visualIndexOf(descRow, sp.desc)
+					if descX < 0 {
+						t.Fatalf("key %q found on footer row %d, but desc %q missing on row %d\nkeyRow:  %q\ndescRow: %q",
+							sp.key, tier, sp.desc, tier+1, keyRow, descRow)
+					}
+					// 中央揃え検証: キーと意味の中心座標の差が 0.5 桁以内（2倍値で差 <= 1）
+					keyCenter2 := 2*keyX + displayWidth(sp.key)
+					descCenter2 := 2*descX + displayWidth(sp.desc)
+					diff := keyCenter2 - descCenter2
+					if diff < 0 {
+						diff = -diff
+					}
+					if diff > 1 {
+						t.Fatalf("key %q (x=%d,w=%d) and desc %q (x=%d,w=%d) not centered (center2 diff=%d)\nkeyRow:  %q\ndescRow: %q",
+							sp.key, keyX, displayWidth(sp.key), sp.desc, descX, displayWidth(sp.desc), diff, keyRow, descRow)
+					}
+					found = true
+					break
+				}
+				if !found {
+					t.Fatalf("footer item (%q, %q) not found in footer:\n%s", sp.key, sp.desc, strings.Join(plainFooter, "\n"))
+				}
+			}
+		})
+	}
+
+	// 高さに制約がある狭い端末で、コマンドバー開閉に伴うフッター行数変化・キャッシュ無効化・寸法維持を検証
+	t.Run("height_constrained_cmdbar_toggle", func(t *testing.T) {
+		app := New(session, Options{})
+		app.Update(tea.WindowSizeMsg{Width: 40, Height: 11})
+
+		steps := []struct {
+			openCmd     bool
+			wantFooterH int
+		}{
+			{openCmd: false, wantFooterH: 4},
+			{openCmd: true, wantFooterH: 2},
+			{openCmd: false, wantFooterH: 4},
+		}
+		for _, st := range steps {
+			if st.openCmd {
+				app.showCommandBar(":")
+			} else {
+				app.hideCommandBar()
+			}
+			g := app.Geometry()
+			if g.FooterH != st.wantFooterH {
+				t.Fatalf("cmd=%v: FooterH = %d, want %d", st.openCmd, g.FooterH, st.wantFooterH)
+			}
+			if g.BodyH < 6 {
+				t.Fatalf("cmd=%v: BodyH = %d, want >= 6", st.openCmd, g.BodyH)
+			}
+			lines := strings.Split(app.RenderContent(), "\n")
+			if len(lines) != 11 {
+				t.Fatalf("cmd=%v: line count = %d, want 11 (FooterH=%d, BodyH=%d)", st.openCmd, len(lines), g.FooterH, g.BodyH)
+			}
+			for i, line := range lines {
+				if w := lipgloss.Width(line); w != 40 {
+					t.Fatalf("cmd=%v line %d: width = %d, want 40", st.openCmd, i, w)
+				}
+			}
+		}
+
+		// 複数段フッター表示中でもコマンドバーのマウスクリック座標が一致することを確認
+		app.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+		app.showCommandBar(":")
+		app.setFocus(focusEditor)
+		g := app.Geometry()
+		app.Update(tea.MouseClickMsg{X: 5, Y: g.BodyY + g.BodyH, Button: tea.MouseLeft})
+		if app.focus != focusCommand {
+			t.Fatalf("expected focusCommand when clicking command bar with multi-tier footer (BodyY=%d BodyH=%d FooterH=%d)",
+				g.BodyY, g.BodyH, g.FooterH)
+		}
+	})
+}

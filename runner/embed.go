@@ -29,6 +29,9 @@ var dockerRunnerSource string
 //go:embed php/docker-stop.php
 var dockerStopSource string
 
+//go:embed php/scan-symbols.php
+var scanSymbolsSource string
+
 // wslSupervisor は WSL 内で PHP を新しいプロセスグループとして起動し、
 // coreutils の timeout で実行時間を制限する。
 const wslSupervisor = `PHP_WORKBENCH_GROUP=$$; export PHP_WORKBENCH_GROUP; exec timeout --signal=KILL "$1" "$2" -d display_errors=stderr -d log_errors=0 -d html_errors=0 -r "$3"`

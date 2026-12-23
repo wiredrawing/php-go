@@ -153,12 +153,13 @@ func (r paneRect) Contains(x, y int) bool {
 
 // layoutGeometry はヘッダー・ボディ・コマンドバー・フッターと両ペインの矩形を保持する。
 type layoutGeometry struct {
-	TotalW int
-	TotalH int
-	BodyY  int
-	BodyH  int
-	Editor paneRect
-	Output paneRect
+	TotalW  int
+	TotalH  int
+	BodyY   int
+	BodyH   int
+	FooterH int
+	Editor  paneRect
+	Output  paneRect
 }
 
 // computeGeometry は端末サイズ・コマンドバー有無・レイアウト・比率から各ペイン矩形を計算する。
@@ -166,26 +167,46 @@ func computeGeometry(totalW, totalH int, cmdVisible bool, layout LayoutMode, rat
 	if totalW < 20 {
 		totalW = 20
 	}
-	if totalH < 8 {
-		totalH = 8
+	if totalH < 9 {
+		totalH = 9
 	}
 
-	chromeRows := 2 // header (1) + footer (1)
+	const (
+		headerRows = 1
+		minBodyH   = 6
+	)
+	cmdRows := 0
 	if cmdVisible {
-		chromeRows++ // command bar (1)
+		cmdRows = 1
 	}
-	bodyY := 1
-	bodyH := totalH - chromeRows
-	if bodyH < 6 {
-		bodyH = 6
+
+	maxFooterRows := totalH - headerRows - cmdRows - minBodyH
+	if maxFooterRows < 2 {
+		maxFooterRows = 2
+	}
+	maxFooterTiers := maxFooterRows / 2
+	footerTiers := footerTierCount(totalW)
+	if footerTiers > maxFooterTiers {
+		footerTiers = maxFooterTiers
+	}
+	if footerTiers < 1 {
+		footerTiers = 1
+	}
+	footerH := footerTiers * 2
+
+	bodyY := headerRows
+	bodyH := totalH - headerRows - cmdRows - footerH
+	if bodyH < minBodyH {
+		bodyH = minBodyH
 	}
 
 	ratio := ClampRatio(ratioPct)
 	g := layoutGeometry{
-		TotalW: totalW,
-		TotalH: totalH,
-		BodyY:  bodyY,
-		BodyH:  bodyH,
+		TotalW:  totalW,
+		TotalH:  totalH,
+		BodyY:   bodyY,
+		BodyH:   bodyH,
+		FooterH: footerH,
 	}
 
 	if layout.IsHorizontal() {

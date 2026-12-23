@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"fmt"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -273,9 +272,207 @@ func wrapOutputText(s string, width int) string {
 	return strings.Join(dst, "\n")
 }
 
-// formatBadge はフッターのショートカットガイド 1 項目を整形する。
-func formatBadge(style lipgloss.Style, keyLabel, desc string) string {
-	return fmt.Sprintf("%s %s", style.Render(keyLabel), desc)
+const (
+	footerLeftMargin   = 1
+	footerWideGap      = 2
+	footerCompactGap   = 1
+	footerBadgePadding = 2 // styleBadge* の Padding(0, 1) による左右余白の合計
+)
+
+type footerItemRole int
+
+const (
+	footerRoleNormal footerItemRole = iota
+	footerRolePrimary
+	footerRoleStop
+)
+
+type footerItemSpec struct {
+	role footerItemRole
+	key  string
+	desc string
+}
+
+type footerItem struct {
+	style lipgloss.Style
+	key   string
+	desc  string
+}
+
+var defaultFooterSpecs = []footerItemSpec{
+	{role: footerRolePrimary, key: "Ctrl+Enter/F5", desc: "実行"},
+	{role: footerRoleStop, key: "Ctrl+C/Esc", desc: "停止"},
+	{role: footerRoleNormal, key: "F6/Shift+Tab", desc: "切替"},
+	{role: footerRoleNormal, key: "F4", desc: "配置"},
+	{role: footerRoleNormal, key: "F7", desc: "入替"},
+	{role: footerRoleNormal, key: "Alt+-/=", desc: "比率"},
+	{role: footerRoleNormal, key: "F2", desc: "コマンド"},
+	{role: footerRoleNormal, key: "F3", desc: "eval"},
+	{role: footerRoleNormal, key: "F8", desc: "クリア"},
+	{role: footerRoleNormal, key: "Ctrl+Q/F10", desc: "終了"},
+}
+
+var defaultFooterWidths = func() []int {
+	ws := make([]int, len(defaultFooterSpecs))
+	for i, sp := range defaultFooterSpecs {
+		ws[i] = footerColumnWidth(sp.key, sp.desc)
+	}
+	return ws
+}()
+
+func footerColumnWidth(key, desc string) int {
+	badgeW := displayWidth(key) + footerBadgePadding
+	descW := displayWidth(desc)
+	if descW > badgeW {
+		return descW
+	}
+	return badgeW
+}
+
+// splitFooterTiers は各項目幅のスライスを端末幅 totalW に収まる段ごとのインデックス列へ分割する。
+// 全項目が1段に収まる場合は 2スペース間隔 → 1スペース間隔 の順で採用し、
+// 1段に収まらない場合は 2スペース間隔で複数段へ折り返す。
+func splitFooterTiers(widths []int, totalW int) ([][]int, int) {
+	if len(widths) == 0 {
+		return nil, footerWideGap
+	}
+	usableW := totalW - footerLeftMargin
+	if usableW < 1 {
+		usableW = 1
+	}
+
+	sumW := 0
+	for _, w := range widths {
+		sumW += w
+	}
+
+	if sumW+footerWideGap*(len(widths)-1) <= usableW {
+		tier := make([]int, len(widths))
+		for i := range widths {
+			tier[i] = i
+		}
+		return [][]int{tier}, footerWideGap
+	}
+	if sumW+footerCompactGap*(len(widths)-1) <= usableW {
+		tier := make([]int, len(widths))
+		for i := range widths {
+			tier[i] = i
+		}
+		return [][]int{tier}, footerCompactGap
+	}
+
+	gap := footerWideGap
+	var tiers [][]int
+	var cur []int
+	curW := 0
+	for i, w := range widths {
+		if len(cur) > 0 && curW+gap+w > usableW {
+			tiers = append(tiers, cur)
+			cur = nil
+			curW = 0
+		}
+		if len(cur) > 0 {
+			curW += gap
+		}
+		cur = append(cur, i)
+		curW += w
+	}
+	if len(cur) > 0 {
+		tiers = append(tiers, cur)
+	}
+	return tiers, gap
+}
+
+// footerTierCount は既定のフッター項目を幅 totalW で描画したときの段数（1段=2行）を返す。
+func footerTierCount(totalW int) int {
+	tiers, _ := splitFooterTiers(defaultFooterWidths, totalW)
+	if len(tiers) == 0 {
+		return 1
+	}
+	return len(tiers)
+}
+
+func centerCell(content string, contentW, colW int) string {
+	pad := colW - contentW
+	if pad <= 0 {
+		return content
+	}
+	left := pad / 2
+	right := pad - left
+	return repeatSpaces(left) + content + repeatSpaces(right)
+}
+
+// renderFooterBlock はフッターの各コマンドを「上段: キー表記 / 下段: 意味（各列中央揃え）」の
+// 2行1段構成で描画し、端末幅 totalW に収まらない場合は複数段へ折り返す。
+// 端末高さの制約により maxTiers 段を超える場合は末尾段に省略記号を添えて収める。
+func renderFooterBlock(items []footerItem, totalW, maxTiers int) string {
+	if totalW <= 0 || len(items) == 0 {
+		return ""
+	}
+	if maxTiers < 1 {
+		maxTiers = 1
+	}
+
+	widths := make([]int, len(items))
+	badges := make([]string, len(items))
+	badgeWs := make([]int, len(items))
+	descWs := make([]int, len(items))
+	for i, it := range items {
+		badges[i] = it.style.Render(it.key)
+		badgeWs[i] = displayWidth(badges[i])
+		descWs[i] = displayWidth(it.desc)
+		colW := badgeWs[i]
+		if descWs[i] > colW {
+			colW = descWs[i]
+		}
+		widths[i] = colW
+	}
+
+	tiers, gap := splitFooterTiers(widths, totalW)
+	truncated := false
+	if len(tiers) > maxTiers {
+		tiers = tiers[:maxTiers]
+		truncated = true
+	}
+
+	usableW := totalW - footerLeftMargin
+	if usableW < 1 {
+		usableW = 1
+	}
+	margin := repeatSpaces(footerLeftMargin)
+	sep := repeatSpaces(gap)
+	lines := make([]string, 0, len(tiers)*2)
+
+	for tIdx, tier := range tiers {
+		var keyLine, descLine strings.Builder
+		keyLine.WriteString(margin)
+		descLine.WriteString(margin)
+
+		tierW := 0
+		for pos, idx := range tier {
+			if pos > 0 {
+				keyLine.WriteString(sep)
+				descLine.WriteString(sep)
+				tierW += gap
+			}
+			colW := widths[idx]
+			keyLine.WriteString(centerCell(badges[idx], badgeWs[idx], colW))
+			descLine.WriteString(centerCell(items[idx].desc, descWs[idx], colW))
+			tierW += colW
+		}
+		if truncated && tIdx == len(tiers)-1 {
+			if tierW+2 <= usableW {
+				keyLine.WriteString(" …")
+			} else if tierW+1 <= usableW {
+				keyLine.WriteString("…")
+			}
+		}
+		lines = append(lines,
+			fitSingleLine(keyLine.String(), totalW),
+			fitSingleLine(descLine.String(), totalW),
+		)
+	}
+	return joinStacked(lines...)
 }
 
 // joinSideBySide は同じ高さ・厳密な幅で描画済みの2つのボックスを、
