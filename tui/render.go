@@ -46,19 +46,19 @@ var (
 	styleBadgePrimary = lipgloss.NewStyle().
 				Background(lipgloss.Color("51")).
 				Foreground(lipgloss.Color("16")).
-				Bold(true).
-				Padding(0, 1)
+				Bold(true)
 
 	styleBadgeStopActive = lipgloss.NewStyle().
 				Background(lipgloss.Color("220")).
 				Foreground(lipgloss.Color("16")).
-				Bold(true).
-				Padding(0, 1)
+				Bold(true)
 
 	styleBadgeNormal = lipgloss.NewStyle().
 				Background(lipgloss.Color("240")).
-				Foreground(lipgloss.Color("255")).
-				Padding(0, 1)
+				Foreground(lipgloss.Color("255"))
+
+	styleFooterDesc = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("248"))
 
 	styleCmdLabel = lipgloss.NewStyle().
 			Bold(true).
@@ -276,7 +276,7 @@ const (
 	footerLeftMargin   = 1
 	footerWideGap      = 2
 	footerCompactGap   = 1
-	footerBadgePadding = 2 // styleBadge* の Padding(0, 1) による左右余白の合計
+	footerBadgePadding = 0 // コンパクト表示のためバッジ内パディングなし
 )
 
 type footerItemRole int
@@ -300,15 +300,15 @@ type footerItem struct {
 }
 
 var defaultFooterSpecs = []footerItemSpec{
-	{role: footerRolePrimary, key: "Ctrl+Enter/F5", desc: "実行"},
+	{role: footerRolePrimary, key: "Ctrl+X/F5", desc: "実行"},
 	{role: footerRoleStop, key: "Ctrl+C/Esc", desc: "停止"},
-	{role: footerRoleNormal, key: "F6/Shift+Tab", desc: "切替"},
+	{role: footerRoleNormal, key: "F6/S+Tab", desc: "切替"},
 	{role: footerRoleNormal, key: "F4", desc: "配置"},
 	{role: footerRoleNormal, key: "F7", desc: "入替"},
 	{role: footerRoleNormal, key: "Alt+-/=", desc: "比率"},
-	{role: footerRoleNormal, key: "F2", desc: "コマンド"},
+	{role: footerRoleNormal, key: "Ctrl+O/F2", desc: "Cmd"},
 	{role: footerRoleNormal, key: "F3", desc: "eval"},
-	{role: footerRoleNormal, key: "F8", desc: "クリア"},
+	{role: footerRoleNormal, key: "F8", desc: "消去"},
 	{role: footerRoleNormal, key: "Ctrl+Q/F10", desc: "終了"},
 }
 
@@ -457,7 +457,7 @@ func renderFooterBlock(items []footerItem, totalW, maxTiers int) string {
 			}
 			colW := widths[idx]
 			keyLine.WriteString(centerCell(badges[idx], badgeWs[idx], colW))
-			descLine.WriteString(centerCell(items[idx].desc, descWs[idx], colW))
+			descLine.WriteString(centerCell(styleFooterDesc.Render(items[idx].desc), descWs[idx], colW))
 			tierW += colW
 		}
 		if truncated && tIdx == len(tiers)-1 {

@@ -245,7 +245,7 @@ func TestTUILayoutAndRatioShortcutsAndCommands(t *testing.T) {
 	}
 }
 
-func TestCtrlEnterExecutesWhilePlainEnterInsertsNewline(t *testing.T) {
+func TestCtrlXExecutesWhilePlainEnterAndCtrlEnterDoNot(t *testing.T) {
 	session := newTestSession(t)
 	app := New(session, Options{})
 	app.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
@@ -272,10 +272,26 @@ func TestCtrlEnterExecutesWhilePlainEnterInsertsNewline(t *testing.T) {
 		t.Fatalf("plain Enter should insert newline, got %q", app.EditorText())
 	}
 
-	// Ctrl+Enter（ModCtrl + KeyEnter）は実行コマンドを返す
+	// Ctrl+Enter / Ctrl+KpEnter は Ctrl+X に置き換え済みのため実行されない
 	app.SetEditorText("echo 2;")
+	app.Update(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModCtrl})
+	app.Update(tea.KeyPressMsg{Code: tea.KeyKpEnter, Mod: tea.ModCtrl})
+	if app.IsRunning() {
+		t.Fatal("Ctrl+Enter should not execute code after replacing with Ctrl+X")
+	}
+
+	// Alt+Enter は引き続き実行キーとして認識される
+	if !isRunKey(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModAlt}) {
+		t.Fatal("Alt+Enter should remain a run key")
+	}
+	if isRunKey(tea.KeyPressMsg{Code: 'x', Mod: tea.ModCtrl | tea.ModShift}) ||
+		isRunKey(tea.KeyPressMsg{Code: 'x', Mod: tea.ModCtrl | tea.ModAlt}) {
+		t.Fatal("Ctrl+Shift+X / Ctrl+Alt+X should not be treated as run key")
+	}
+
+	// Ctrl+X（ModCtrl + 'x'）は実行コマンドを返す
 	p, errCh := startHeadlessProgram(t, app)
-	p.Send(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModCtrl})
+	p.Send(tea.KeyPressMsg{Code: 'x', Mod: tea.ModCtrl})
 
 	waitForCondition(t, 3*time.Second, func() bool {
 		_, st := app.Status()
@@ -520,7 +536,7 @@ func TestTUILocalRealPHPExecution(t *testing.T) {
 	app.SetEditorText("echo \"こんにちは\\n\";\nvar_dump(['key' => 42]);")
 
 	p, errCh := startHeadlessProgram(t, app)
-	p.Send(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModCtrl})
+	p.Send(tea.KeyPressMsg{Code: 'x', Mod: tea.ModCtrl})
 
 	waitForCondition(t, 5*time.Second, func() bool {
 		_, st := app.Status()
@@ -622,7 +638,7 @@ func TestFooterCenteredUnderCommandAndMultiTierWrapping(t *testing.T) {
 	}{
 		{name: "wide_120", width: 120, height: 32, wantFooterH: 2},
 		{name: "compact_100", width: 100, height: 30, wantFooterH: 2},
-		{name: "narrow_80", width: 80, height: 24, wantFooterH: 4},
+		{name: "compact_80", width: 80, height: 24, wantFooterH: 2},
 		{name: "narrow_60", width: 60, height: 24, wantFooterH: 4},
 		{name: "narrow_40", width: 40, height: 24, wantFooterH: 6},
 	}
@@ -735,6 +751,125 @@ func TestFooterCenteredUnderCommandAndMultiTierWrapping(t *testing.T) {
 		if app.focus != focusCommand {
 			t.Fatalf("expected focusCommand when clicking command bar with multi-tier footer (BodyY=%d BodyH=%d FooterH=%d)",
 				g.BodyY, g.BodyH, g.FooterH)
+		}
+	})
+}
+
+func TestCommandBarShortcutF2AndCtrlColon(t *testing.T) {
+	session := newTestSession(t)
+
+	openCases := []struct {
+		name string
+		msg  tea.KeyPressMsg
+	}{
+		{name: "f2", msg: tea.KeyPressMsg{Code: tea.KeyF2}},
+		{name: "f2_with_numlock", msg: tea.KeyPressMsg{Code: tea.KeyF2, Mod: tea.ModNumLock}},
+		{name: "ctrl_o", msg: tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl}},
+		{name: "ctrl_o_with_numlock", msg: tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl | tea.ModNumLock}},
+		{name: "ctrl_o_with_capslock", msg: tea.KeyPressMsg{Code: 'O', Mod: tea.ModCtrl | tea.ModCapsLock}},
+		{name: "ctrl_colon_jis", msg: tea.KeyPressMsg{Code: ':', Mod: tea.ModCtrl}},
+		{name: "ctrl_colon_with_numlock", msg: tea.KeyPressMsg{Code: ':', Mod: tea.ModCtrl | tea.ModNumLock}},
+		{name: "ctrl_shift_colon", msg: tea.KeyPressMsg{Code: ':', Mod: tea.ModCtrl | tea.ModShift}},
+		{name: "ctrl_shift_semicolon_shifted_colon", msg: tea.KeyPressMsg{Code: ';', ShiftedCode: ':', Mod: tea.ModCtrl | tea.ModShift}},
+		{name: "ctrl_shift_semicolon_us_csi_u", msg: tea.KeyPressMsg{Code: ';', Mod: tea.ModCtrl | tea.ModShift}},
+	}
+
+	for _, tc := range openCases {
+		t.Run("open_"+tc.name, func(t *testing.T) {
+			for _, startFocus := range []focusPane{focusEditor, focusOutput} {
+				app := New(session, Options{})
+				app.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+				app.setFocus(startFocus)
+				app.comp.open = true
+
+				_, cmd := app.Update(tc.msg)
+				if !app.cmdVisible || app.focus != focusCommand {
+					t.Fatalf("focus=%v key=%+v: expected command bar open & focused, got cmdVisible=%v focus=%v",
+						startFocus, tc.msg, app.cmdVisible, app.focus)
+				}
+				if app.cmdInput.Value() != ":" {
+					t.Fatalf("expected cmdInput value %q, got %q", ":", app.cmdInput.Value())
+				}
+				if app.comp.open {
+					t.Fatal("expected completion popup to close when opening command bar")
+				}
+				if cmd == nil {
+					t.Fatal("expected textinput.Blink cmd when opening command bar")
+				}
+
+				// コマンドバー表示中の再押下では入力内容が壊れないこと
+				app.Update(tc.msg)
+				if !app.cmdVisible || app.cmdInput.Value() != ":" {
+					t.Fatalf("repeating shortcut while cmdVisible mutated input: visible=%v val=%q",
+						app.cmdVisible, app.cmdInput.Value())
+				}
+			}
+		})
+	}
+
+	// エディタ上で通常の ':' 等はコマンドバーを開かず通常入力されること
+	noOpenCases := []struct {
+		name      string
+		msg       tea.KeyPressMsg
+		wantInput string
+	}{
+		{name: "plain_o", msg: tea.KeyPressMsg{Code: 'o', Text: "o"}, wantInput: "o"},
+		{name: "ctrl_shift_o", msg: tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl | tea.ModShift}},
+		{name: "ctrl_alt_o", msg: tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl | tea.ModAlt}},
+		{name: "plain_colon", msg: tea.KeyPressMsg{Code: ':', Text: ":"}, wantInput: ":"},
+		{name: "shifted_colon_us", msg: tea.KeyPressMsg{Code: ';', ShiftedCode: ':', Mod: tea.ModShift, Text: ":"}, wantInput: ":"},
+		{name: "ctrl_alt_colon", msg: tea.KeyPressMsg{Code: ':', Mod: tea.ModCtrl | tea.ModAlt}},
+		{name: "ctrl_semicolon_no_shift", msg: tea.KeyPressMsg{Code: ';', Mod: tea.ModCtrl}},
+		{name: "jis_ctrl_asterisk", msg: tea.KeyPressMsg{Code: ':', ShiftedCode: '*', Mod: tea.ModCtrl | tea.ModShift}},
+		{name: "jis_ctrl_plus", msg: tea.KeyPressMsg{Code: ';', ShiftedCode: '+', Mod: tea.ModCtrl | tea.ModShift}},
+		{name: "ctrl_f2", msg: tea.KeyPressMsg{Code: tea.KeyF2, Mod: tea.ModCtrl}},
+	}
+
+	for _, tc := range noOpenCases {
+		t.Run("no_open_"+tc.name, func(t *testing.T) {
+			app := New(session, Options{})
+			app.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+			app.Update(tc.msg)
+			if app.cmdVisible {
+				t.Fatalf("key %+v should not open command bar", tc.msg)
+			}
+			if tc.wantInput != "" && app.EditorText() != tc.wantInput {
+				t.Fatalf("expected editor text %q, got %q", tc.wantInput, app.EditorText())
+			}
+		})
+	}
+
+	// Ctrl+O でコマンドバーを開きそのままコマンド実行できること
+	t.Run("execute_command_via_ctrl_o", func(t *testing.T) {
+		app := New(session, Options{})
+		app.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+		app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+		for _, r := range "layout rl" {
+			app.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+		}
+		app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		if app.cmdVisible {
+			t.Fatal("expected command bar to close after Enter")
+		}
+		if app.Layout() != LayoutRightLeft {
+			t.Fatalf("expected LayoutRightLeft after :layout rl via Ctrl+O, got %v", app.Layout())
+		}
+	})
+
+	// Ctrl+: でコマンドバーを開きそのままコマンド実行できること
+	t.Run("execute_command_via_ctrl_colon", func(t *testing.T) {
+		app := New(session, Options{})
+		app.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+		app.Update(tea.KeyPressMsg{Code: ':', Mod: tea.ModCtrl})
+		for _, r := range "layout tb" {
+			app.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+		}
+		app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		if app.cmdVisible {
+			t.Fatal("expected command bar to close after Enter")
+		}
+		if app.Layout() != LayoutTopBottom {
+			t.Fatalf("expected LayoutTopBottom after :layout tb via Ctrl+:, got %v", app.Layout())
 		}
 	})
 }

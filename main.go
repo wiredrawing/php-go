@@ -90,7 +90,7 @@ func main() {
 					fmt.Print(config.ColorWrapping(config.Yellow, "[実行中の処理を停止しています...]\r\n"))
 					continue
 				}
-				fmt.Printf(config.ColorWrapping(config.Yellow, "Please input the word 'exit' to exit the program.\r\n"))
+				fmt.Print(config.ColorWrapping(config.Yellow, "Please input the word 'exit' to exit the program.\r\n"))
 			} else {
 				if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 					fmt.Print("[Ignored interrupt].\r\n")

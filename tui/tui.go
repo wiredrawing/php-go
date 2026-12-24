@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	defaultPlaceholder    = "// PHPコードを入力し、Ctrl+Enter（F5 / Ctrl+R / Alt+Enter）で実行\n// 例:\n// $items = [1, 2, 3];\n// var_dump(array_sum($items));"
+	defaultPlaceholder    = "// PHPコードを入力し、Ctrl+X（F5 / Ctrl+R / Alt+Enter）で実行\n// 例:\n// $items = [1, 2, 3];\n// var_dump(array_sum($items));"
 	maxUndoEntries        = 100
 	streamCoalesceWindow  = 16 * time.Millisecond
 )
@@ -501,15 +501,61 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return a, nil
 }
 
-// isRunKey は Ctrl+Enter（テンキー含む）・Alt+Enter・F5・Ctrl+R・Ctrl+J を判定する。
+// isRunKey は Ctrl+X・F5・Ctrl+R・Ctrl+J・Alt+Enter（テンキー含む）を判定する。
 func isRunKey(msg tea.KeyPressMsg) bool {
 	k := msg.Key()
+	noExtraMod := !k.Mod.Contains(tea.ModAlt) &&
+		!k.Mod.Contains(tea.ModSuper) &&
+		!k.Mod.Contains(tea.ModHyper) &&
+		!k.Mod.Contains(tea.ModMeta)
+	if (k.Code == 'x' || k.Code == 'X') && k.Mod.Contains(tea.ModCtrl) && !k.Mod.Contains(tea.ModShift) && noExtraMod {
+		return true
+	}
 	if (k.Code == tea.KeyEnter || k.Code == tea.KeyKpEnter) &&
-		(k.Mod.Contains(tea.ModCtrl) || k.Mod.Contains(tea.ModAlt)) {
+		k.Mod.Contains(tea.ModAlt) && !k.Mod.Contains(tea.ModCtrl) {
 		return true
 	}
 	switch msg.String() {
-	case "ctrl+enter", "ctrl+kpenter", "alt+enter", "alt+kpenter", "f5", "ctrl+r", "ctrl+j":
+	case "ctrl+x", "alt+enter", "alt+kpenter", "f5", "ctrl+r", "ctrl+j":
+		return true
+	}
+	return false
+}
+
+// isCommandBarKey は F2・Ctrl+O および Ctrl+:（US 配列の Ctrl+Shift+; を含む）を判定する。
+func isCommandBarKey(msg tea.KeyPressMsg) bool {
+	k := msg.Key()
+	noExtraMod := !k.Mod.Contains(tea.ModAlt) &&
+		!k.Mod.Contains(tea.ModSuper) &&
+		!k.Mod.Contains(tea.ModHyper) &&
+		!k.Mod.Contains(tea.ModMeta)
+
+	if k.Code == tea.KeyF2 && !k.Mod.Contains(tea.ModCtrl) && !k.Mod.Contains(tea.ModShift) && noExtraMod {
+		return true
+	}
+	if k.Mod.Contains(tea.ModCtrl) && noExtraMod {
+		// Ctrl+O: 古い端末・JIS/US 配列を問わず確実に届く F2 エイリアス
+		if (k.Code == 'o' || k.Code == 'O') && !k.Mod.Contains(tea.ModShift) {
+			return true
+		}
+		// Kitty 拡張プロトコル等で ShiftedCode=':' が通知される場合（US 配列の Ctrl+Shift+; 等）
+		if k.ShiftedCode == ':' && k.Mod.Contains(tea.ModShift) {
+			return true
+		}
+		// JIS 配列の Ctrl+: や ':' を直接 Code として送る端末（CSI 58;5u / CSI 27;5;58~ / CSI 27;6;58~ 等）
+		if k.Code == ':' {
+			// JIS 配列の Ctrl+Shift+:（Ctrl+*）で ShiftedCode='*' が通知されるケースは除外
+			if !k.Mod.Contains(tea.ModShift) || k.ShiftedCode == 0 || k.ShiftedCode == ':' {
+				return true
+			}
+		}
+		// alternate key を送らない CSI-u / Win32 端末での US 配列 Ctrl+Shift+;（CSI 59;6u 等）
+		if k.Code == ';' && k.Mod.Contains(tea.ModShift) && k.ShiftedCode == 0 {
+			return true
+		}
+	}
+	switch msg.String() {
+	case "f2", "ctrl+o", "ctrl+:":
 		return true
 	}
 	return false
@@ -563,6 +609,9 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			return a, nil
 		}
+		if isCommandBarKey(msg) {
+			return a, nil
+		}
 		var cmd tea.Cmd
 		a.cmdInput, cmd = a.cmdInput.Update(msg)
 		return a, cmd
@@ -572,6 +621,11 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if isRunKey(msg) {
 		a.comp.close()
 		return a, a.startRunCmd()
+	}
+	if isCommandBarKey(msg) {
+		a.comp.close()
+		a.showCommandBar(":")
+		return a, textinput.Blink
 	}
 
 	switch keyStr {
@@ -606,11 +660,6 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.comp.close()
 		a.toggleFocus()
 		return a, nil
-
-	case "f2":
-		a.comp.close()
-		a.showCommandBar(":")
-		return a, textinput.Blink
 
 	case "f3":
 		a.toggleEvalMode()
@@ -975,10 +1024,10 @@ func (a *App) showWelcome() {
 	}
 	lines = append(lines,
 		"",
-		styleGray.Render("入力エディタに PHP コードを入力し、Ctrl+Enter（または F5 / Ctrl+R / Alt+Enter）で実行します。"),
+		styleGray.Render("入力エディタに PHP コードを入力し、Ctrl+X（または F5 / Ctrl+R / Alt+Enter）で実行します。"),
 		styleGray.Render("入力中に補完候補を自動表示します（Ctrl+Space で手動表示 / ↑↓選択・Tab or Enter 確定・Esc 閉じる）。"),
 		styleGray.Render("F4 でパネル配置切替（左右/左右反転/上下/上下反転）、F7 で入替、Alt+- / Alt+= で比率調整できます。"),
-		styleGray.Render("F2（または出力ペインで :）で :layout / :ratio / :set / :config / :symbols / :containers / :save / :load を実行できます。"),
+		styleGray.Render("Ctrl+O / F2 / Ctrl+:（または出力ペインで :）で :layout / :ratio / :set / :config / :symbols / :containers / :save / :load を実行できます。"),
 	)
 	a.setOutputContent(strings.Join(lines, "\n"), true)
 }
@@ -1372,21 +1421,21 @@ func (a *App) showConfig() {
 func (a *App) showCommandHelp() {
 	lines := []string{
 		styleBrand.Render("[ショートカットキー]"),
-		"  " + styleYellow.Render("Ctrl+Enter / F5 / Ctrl+R / Alt+Enter") + "  ソース全体を実行（once モード）",
+		"  " + styleYellow.Render("Ctrl+X / F5 / Ctrl+R / Alt+Enter") + "      ソース全体を実行（once モード）",
 		"  " + styleYellow.Render("Ctrl+C / Esc") + "                          実行中の PHP を停止（未実行時の Ctrl+C は終了案内）",
 		"  " + styleYellow.Render("F6 / Shift+Tab") + "                        入力ペインと出力ペインのフォーカス切替（マウスクリック可）",
 		"  " + styleYellow.Render("F4") + "                                    パネル配置切替（左入力/右出力 → 左出力/右入力 → 上入力/下出力 → 上出力/下入力）",
 		"  " + styleYellow.Render("F7") + "                                    入力ペインと出力ペインの位置を入れ替え",
 		"  " + styleYellow.Render("Alt+- / Alt+=") + "                         入力パネルの比率を調整（-5% / +5%、出力ペインでは - / + も可）",
 		"  " + styleYellow.Render("F9 / Alt+0") + "                            パネル比率を 50:50 にリセット",
-		"  " + styleYellow.Render("F2") + "                                    コマンドバーを開く（出力ペインでは : でも開けます）",
+		"  " + styleYellow.Render("Ctrl+O / F2 / Ctrl+:") + "                  コマンドバーを開く（出力ペインでは : でも開けます）",
 		"  " + styleYellow.Render("F3") + "                                    eval モード切替（code ⇔ expression）",
 		"  " + styleYellow.Render("F8") + "                                    実行結果ペインをクリア",
 		"  " + styleYellow.Render("Ctrl+Q / F10") + "                          TUI を終了",
 		"  " + styleYellow.Render("Ctrl+Z / Ctrl+Y / Ctrl+V") + "              元に戻す / やり直し / 貼り付け（ソース入力）",
 		"  " + styleYellow.Render("Ctrl+Space") + "                            入力補完候補を表示（↑↓選択 / Tab・Enter確定 / Esc閉じる）",
 		"",
-		styleBrand.Render("[コマンド一覧 (F2)]"),
+		styleBrand.Render("[コマンド一覧 (Ctrl+O / F2)]"),
 		"  " + styleCyan.Render(":layout [配置]") + "           パネル配置を表示・変更（left-right / right-left / top-bottom / bottom-top / next）",
 		"  " + styleCyan.Render(":swap") + "                    入力と出力パネルの位置を入替",
 		"  " + styleCyan.Render(":ratio [20-80|+N|-N|reset]") + " 入力パネルの比率を表示・変更",

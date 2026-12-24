@@ -34,20 +34,20 @@ phpgo --cli
 
 | キー | 操作 |
 |---|---|
-| `Ctrl+Enter` / `F5` / `Ctrl+R` / `Alt+Enter` | 入力エディタのソース全体を実行（`Enter` 単体は改行） |
+| `Ctrl+X` / `F5` / `Ctrl+R` / `Alt+Enter` | 入力エディタのソース全体を実行（`Enter` 単体は改行） |
 | `Ctrl+C` / `Esc` | 実行中の PHP（と子プロセス）を停止（未実行時の `Ctrl+C` では終了しない） |
 | `F6` / `Shift+Tab` | 入力ペインと出力ペインのフォーカス切替（マウスクリック・ホイールスクロール可） |
 | `F4` | パネル配置切替（`左入力/右出力` → `左出力/右入力` → `上入力/下出力` → `上出力/下入力`） |
 | `F7` | 分割方向を保ったまま入力ペインと出力ペインを入れ替え |
 | `Alt+-` / `Alt+=` | 入力パネルの比率を調整（-5% / +5%、出力ペインでは `-` / `+` も可） |
 | `F9` / `Alt+0` | パネル比率を 50:50 にリセット |
-| `F2`（または出力ペインで `:`） | コマンドバーを開く（`:layout` / `:swap` / `:ratio` / `:set` / `:config` / `:containers` / `:eval` / `:save` / `:load` / `:copy` / `:help` / `:quit`） |
+| `Ctrl+O` / `F2` / `Ctrl+:`（または出力ペインで `:`） | コマンドバーを開く（`:layout` / `:swap` / `:ratio` / `:set` / `:config` / `:containers` / `:eval` / `:save` / `:load` / `:copy` / `:help` / `:quit`） |
 | `F3` | `eval` モード切替（`code` ⇔ `expression`） |
 | `F8` | 実行結果ペインをクリア |
 | `Ctrl+Z` / `Ctrl+Y` / `Ctrl+V` | 元に戻す / やり直し / クリップボード貼り付け（入力エディタ） |
 | `Ctrl+Q` / `F10` | TUI を終了 |
 
-#### パネル配置コマンド（`F2` で開くコマンドバー）
+#### パネル配置コマンド（`Ctrl+O` / `F2` で開くコマンドバー）
 | コマンド | 内容 |
 |---|---|
 | `:layout [left-right\|right-left\|top-bottom\|bottom-top\|next]` | パネル配置を表示・変更（`lr` / `rl` / `tb` / `bt` の短縮指定可） |
