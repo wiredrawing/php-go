@@ -95,7 +95,7 @@ func TestMultilineEditorCLISyntaxHighlightingEndToEnd(t *testing.T) {
 	var out bytes.Buffer
 	var testEd multiline.Editor
 	testEd.SetTty(&auto.Pilot{Text: keyin, Width: 100, Height: 25})
-	if err := configureMultilineEditor(&testEd, &out, simplehistory.New()); err != nil {
+	if err := configureMultilineEditor(&testEd, &out, simplehistory.New(), newCLICompleter()); err != nil {
 		t.Fatalf("configureMultilineEditor failed: %v", err)
 	}
 
@@ -188,7 +188,7 @@ func TestMultilineEditorSubmitKeyBindingsPreserved(t *testing.T) {
 			var out bytes.Buffer
 			var testEd multiline.Editor
 			testEd.SetTty(&auto.Pilot{Text: tc.keys, Width: 80, Height: 24})
-			if err := configureMultilineEditor(&testEd, &out, simplehistory.New()); err != nil {
+			if err := configureMultilineEditor(&testEd, &out, simplehistory.New(), newCLICompleter()); err != nil {
 				t.Fatalf("configureMultilineEditor failed: %v", err)
 			}
 			got, err := testEd.Read(context.Background())

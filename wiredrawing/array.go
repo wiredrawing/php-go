@@ -67,11 +67,18 @@ var worsToExisSet = map[string]struct{}{
 // BindKey / SetPrompt / SubmitOnEnterWhen / SetWriter / SetHistory などは
 // 入力ごとに変える必要がない静的な設定なので、プロセス内で 1 度だけ実行する。
 var (
-	stdInputInitOnce sync.Once
-	stdInputHistory  = simplehistory.New()
+	stdInputInitOnce  sync.Once
+	stdInputHistory   = simplehistory.New()
+	stdInputCompleter = newCLICompleter()
 	// エディタ出力と拡張キーボードプロトコルの制御シーケンスを書き込む共有 Writer。
 	stdInputWriter = colorable.NewColorableStdout()
 )
+
+// SetCompletionProvider は --cli モードの入力補完が参照する
+// プロジェクトシンボル・Laravel モード・蓄積コードのプロバイダを設定する。
+func SetCompletionProvider(p CompletionProvider) {
+	stdInputCompleter.setProvider(p)
+}
 
 // Ctrl+Enter を Enter と区別するための拡張キーボードプロトコル制御シーケンス。
 // 非対応の端末では単に無視される。
@@ -95,9 +102,9 @@ func (osClipboard) Write(s string) error {
 	return clipboard.WriteAll(s)
 }
 
-func configureMultilineEditor(editor *multiline.Editor, writer io.Writer, history readline.IHistory) error {
+func configureMultilineEditor(editor *multiline.Editor, writer io.Writer, history readline.IHistory, comp *cliCompleter) error {
 	// BindKey は内部で editor.init() -> LineEditor.Init() を呼ぶため、
-	// Tty / Writer / History / Clipboard / Prompt / Highlight は BindKey より前に設定する。
+	// Tty / Writer / History / Clipboard / Prompt / Highlight / OnAfterRender は BindKey より前に設定する。
 	// 既定の fav.Tty (tty10pe.Tty) は Kitty CSI-u / modifyOtherKeys を途中分断するため、
 	// テスト等で Tty が差し替えられていない場合は cliTty を使用する。
 	if editor.LineEditor.Tty == nil {
@@ -123,6 +130,14 @@ func configureMultilineEditor(editor *multiline.Editor, writer io.Writer, histor
 	editor.DefaultColor = highlight.ANSIReset
 	editor.ResetColor = highlight.ANSIReset
 
+	// インライン予測（ゴーストテキスト）はアクティブ行専用の LineEditor.OnAfterRender に設定する。
+	// （editor.OnAfterRender に設定すると非アクティブ行にも描かれてしまうため。）
+	if comp != nil {
+		editor.LineEditor.OnAfterRender = func(b *readline.Buffer, availWidth int) {
+			comp.onAfterRender(editor, b, availWidth)
+		}
+	}
+
 	type ac = readline.AnonymousCommand
 	bindings := []struct {
 		key keys.Code
@@ -147,9 +162,49 @@ func configureMultilineEditor(editor *multiline.Editor, writer io.Writer, histor
 		{keys.Code("\x1b[13;5u"), ac(editor.Submit)},    // kitty protocol / xterm formatOtherKeys=1
 		{keys.Code("\x1b[27;5;13~"), ac(editor.Submit)}, // xterm modifyOtherKeys
 	}
+	if comp != nil {
+		bindings = append(bindings,
+			// 行末のゴースト予測を → / Ctrl+F で確定（予測なし時は通常の右移動）
+			struct {
+				key keys.Code
+				cmd readline.Command
+			}{keys.Right, ac(comp.cmdForwardOrAcceptGhost(editor))},
+			struct {
+				key keys.Code
+				cmd readline.Command
+			}{keys.CtrlF, ac(comp.cmdForwardOrAcceptGhost(editor))},
+			// Tab: 行頭・空白直後はインデント、コード入力中は補完＆対話選択メニュー
+			struct {
+				key keys.Code
+				cmd readline.Command
+			}{keys.CtrlI, ac(comp.cmdTabComplete(editor))},
+			// Ctrl+Space: 任意位置から手動補完（標準 NUL + Kitty 拡張シーケンス）
+			struct {
+				key keys.Code
+				cmd readline.Command
+			}{keys.Code("\x00"), ac(comp.cmdManualComplete(editor))},
+			struct {
+				key keys.Code
+				cmd readline.Command
+			}{keys.Code("\x1b[32;5u"), ac(comp.cmdManualComplete(editor))},
+		)
+	}
 	for _, b := range bindings {
 		if err := editor.BindKey(b.key, b.cmd); err != nil {
 			return err
+		}
+	}
+
+	// BindKey で editor.init() が完了した後に LineFeedWriter をラップし、
+	// ReadLine 終了時（Submit / NewLine / 上下移動 / Ctrl+C 等）に必ずゴーストテキストを消去する。
+	if comp != nil {
+		origLF := editor.LineEditor.LineFeedWriter
+		editor.LineEditor.LineFeedWriter = func(rc readline.Result, w io.Writer) (int, error) {
+			comp.clearGhost(w)
+			if origLF != nil {
+				return origLF(rc, w)
+			}
+			return 0, nil
 		}
 	}
 
@@ -185,7 +240,7 @@ func configureMultilineEditor(editor *multiline.Editor, writer io.Writer, histor
 }
 
 func initStdInput() {
-	Catch(configureMultilineEditor(&ed, stdInputWriter, stdInputHistory))
+	Catch(configureMultilineEditor(&ed, stdInputWriter, stdInputHistory, stdInputCompleter))
 }
 
 // readLines は拡張キーボードプロトコルを有効化した状態で ed.Read を実行する。
@@ -204,6 +259,7 @@ func readLines(ctx context.Context) ([]string, error) {
 // ----------------------------------------
 func StdInput(prompt string, previousInput string, p *PHPExecuter) (string, int) {
 	stdInputInitOnce.Do(initStdInput)
+	stdInputCompleter.refreshTurnSnapshot()
 
 	ctx := context.Background()
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"phpgo/config"
 	"phpgo/runner"
@@ -23,6 +24,12 @@ type Session struct {
 	Eval string
 	// localProject は接続先を local に戻したときのプロジェクト（空ならカレントディレクトリ）
 	localProject string
+
+	symMu        sync.RWMutex
+	symbols      runner.ProjectSymbols
+	symbolsKey   string
+	activeSymKey string
+	scanSymFn    func(runner.Settings) (runner.ProjectSymbols, error)
 }
 
 // Validate は実行方式と実行モードの値を確認する。
@@ -188,6 +195,7 @@ func printCommandHelp() {
 		"                        repl: 入力を蓄積して毎回全体を実行し、新しい出力だけを表示します.",
 		"                        once: 入力ごとに新しいPHPプロセスで1回だけ実行します（変数は保持しません）.",
 		"                        auto: ローカルの通常のPHPは repl、Laravel・WSL・Docker は once.",
+		":symbols [reload]       検出済みの補完シンボル（Model / Controller / Request 等）を表示・再読込します.",
 		":containers             起動中の Docker コンテナを一覧表示します.",
 		"Ctrl + C                実行中の処理（PHPと子プロセス）を停止します.",
 	}
@@ -216,6 +224,9 @@ func (s *Session) HandleCommand(line string) {
 		}
 		key, value, _ := strings.Cut(rest, " ")
 		s.apply(key, unquote(strings.TrimSpace(value)))
+	case ":symbols":
+		forceReload := len(fields) >= 2 && (strings.EqualFold(fields[1], "reload") || strings.EqualFold(fields[1], "refresh"))
+		s.PrintSymbols(forceReload)
 	case ":containers":
 		s.printContainers()
 	default:
@@ -241,6 +252,7 @@ func (s *Session) apply(key, value string) {
 	if before == "repl" && s.EffectiveMode() == "once" {
 		fmt.Println(config.ColorWrapping(gray, "once では蓄積した入力は使いません（repl に戻すと再び使います）。"))
 	}
+	s.RefreshSymbolsIfNeeded()
 }
 
 func parseBool(v string) (bool, error) {
@@ -429,4 +441,192 @@ func inList(v string, candidates ...string) bool {
 		}
 	}
 	return false
+}
+
+// SetScanSymbolsFunc はテスト用にプロジェクトシンボル収集関数を差し替える。
+func (s *Session) SetScanSymbolsFunc(fn func(runner.Settings) (runner.ProjectSymbols, error)) {
+	s.symMu.Lock()
+	s.scanSymFn = fn
+	s.symMu.Unlock()
+}
+
+func (s *Session) scanSymbols(settings runner.Settings) (runner.ProjectSymbols, error) {
+	s.symMu.RLock()
+	fn := s.scanSymFn
+	s.symMu.RUnlock()
+	if fn != nil {
+		return fn(settings)
+	}
+	return runner.ScanProjectSymbols(settings)
+}
+
+func (s *Session) currentSymbolsKey() string {
+	return s.Settings.Key() + "|" + s.Settings.Runtime
+}
+
+// ProjectSymbols は現在読み込まれているプロジェクト補完シンボルをスレッドセーフに返す。
+func (s *Session) ProjectSymbols() runner.ProjectSymbols {
+	s.symMu.RLock()
+	defer s.symMu.RUnlock()
+	return s.symbols
+}
+
+// IsLaravelMode は現在の設定または検出済みシンボルから Laravel モードか判定する。
+func (s *Session) IsLaravelMode() bool {
+	if runner.ResolveRuntime(s.Settings) == "laravel" {
+		return true
+	}
+	if s.Settings.Runtime != "php" && s.ProjectSymbols().IsLaravel {
+		return true
+	}
+	return false
+}
+
+// InitSymbols は現在の接続先に応じて補完用プロジェクトシンボルを読み込む。
+// local は起動直後から補完できるよう軽量スキャンを同期実行し、wsl / docker は非同期実行する。
+func (s *Session) InitSymbols() {
+	key := s.currentSymbolsKey()
+	s.symMu.Lock()
+	s.activeSymKey = key
+	loaded := s.symbolsKey == key
+	s.symMu.Unlock()
+	if loaded {
+		return
+	}
+	settings := s.Settings
+	if settings.Target == "local" {
+		if sym, err := s.scanSymbols(settings); err == nil {
+			s.symMu.Lock()
+			if s.activeSymKey == key {
+				s.symbols = sym
+				s.symbolsKey = key
+			}
+			s.symMu.Unlock()
+		}
+		return
+	}
+	go s.scanSymbolsAsync(key, settings)
+}
+
+func (s *Session) scanSymbolsAsync(key string, settings runner.Settings) {
+	sym, err := s.scanSymbols(settings)
+	if err != nil {
+		return
+	}
+	s.symMu.Lock()
+	if s.activeSymKey == key {
+		s.symbols = sym
+		s.symbolsKey = key
+	}
+	s.symMu.Unlock()
+}
+
+// RefreshSymbolsIfNeeded は接続先やプロジェクト設定が変わった場合に補完シンボルを再読込する。
+func (s *Session) RefreshSymbolsIfNeeded() {
+	key := s.currentSymbolsKey()
+	s.symMu.Lock()
+	s.activeSymKey = key
+	if s.symbolsKey == key {
+		s.symMu.Unlock()
+		return
+	}
+	s.symbols = runner.ProjectSymbols{}
+	s.symbolsKey = ""
+	s.symMu.Unlock()
+
+	s.InitSymbols()
+}
+
+// ReloadSymbolsSync は補完シンボルを同期的に再スキャンして結果をキャッシュへ反映する。
+func (s *Session) ReloadSymbolsSync() (runner.ProjectSymbols, error) {
+	key := s.currentSymbolsKey()
+	s.symMu.Lock()
+	s.activeSymKey = key
+	s.symMu.Unlock()
+
+	sym, err := s.scanSymbols(s.Settings)
+	if err != nil {
+		return runner.ProjectSymbols{}, err
+	}
+	s.symMu.Lock()
+	if s.activeSymKey == key {
+		s.symbols = sym
+		s.symbolsKey = key
+	}
+	s.symMu.Unlock()
+	return sym, nil
+}
+
+// FormatSymbolsText は検出済み補完シンボル一覧をカテゴリ別の整形テキストとして返す。
+func (s *Session) FormatSymbolsText() string {
+	sym := s.ProjectSymbols()
+	var b strings.Builder
+	title := "[補完シンボル一覧]"
+	if s.IsLaravelMode() {
+		title = "[Laravel 補完シンボル一覧]"
+	}
+	b.WriteString(config.ColorWrapping(config.Cyan, title) + "\n")
+	if len(sym.Classes) == 0 {
+		b.WriteString(config.ColorWrapping(gray, "  プロジェクト固有のクラスは見つかりませんでした（PHP 標準・Laravel 組み込み候補は利用できます）。") + "\n")
+		b.WriteString(config.ColorWrapping(gray, "  :symbols reload で再スキャンできます。"))
+		return b.String()
+	}
+
+	categoryOrder := []struct {
+		key   string
+		label string
+	}{
+		{"model", "Models"},
+		{"controller", "Controllers"},
+		{"request", "Requests"},
+		{"resource", "Resources"},
+		{"service", "Services"},
+		{"job", "Jobs"},
+		{"event", "Events"},
+		{"listener", "Listeners"},
+		{"policy", "Policies"},
+		{"mail", "Mail"},
+		{"notification", "Notifications"},
+		{"command", "Commands"},
+		{"middleware", "Middleware"},
+		{"rule", "Rules"},
+		{"provider", "Providers"},
+		{"facade", "Facades"},
+		{"enum", "Enums"},
+		{"interface", "Interfaces"},
+		{"trait", "Traits"},
+		{"class", "Classes"},
+	}
+
+	grouped := make(map[string][]runner.SymbolClass)
+	for _, cls := range sym.Classes {
+		grouped[cls.Category] = append(grouped[cls.Category], cls)
+	}
+	for _, cat := range categoryOrder {
+		list := grouped[cat.key]
+		if len(list) == 0 {
+			continue
+		}
+		b.WriteString("\n" + config.ColorWrapping(config.Cyan, fmt.Sprintf("%s (%d)", cat.label, len(list))) + "\n")
+		for _, cls := range list {
+			b.WriteString(fmt.Sprintf("  %-26s %s\n", cls.Name, config.ColorWrapping(gray, cls.FQCN)))
+		}
+	}
+	b.WriteString("\n" + config.ColorWrapping(gray, ":symbols reload で再スキャン / Tab・Ctrl+Space で補完候補を表示できます。"))
+	return b.String()
+}
+
+// PrintSymbols は :symbols [reload] コマンドの結果を標準出力へ表示する。
+func (s *Session) PrintSymbols(forceReload bool) {
+	s.symMu.RLock()
+	needLoad := forceReload || s.symbolsKey != s.currentSymbolsKey()
+	s.symMu.RUnlock()
+
+	if needLoad {
+		if _, err := s.ReloadSymbolsSync(); err != nil {
+			fmt.Println(config.ColorWrapping(config.Red, fmt.Sprintf("シンボル取得に失敗しました: %v", err)))
+			return
+		}
+	}
+	fmt.Println(s.FormatSymbolsText())
 }

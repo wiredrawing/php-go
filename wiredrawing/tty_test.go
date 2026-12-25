@@ -87,6 +87,11 @@ func TestCLITtySplitAndSubmitWithCtrlXVariants(t *testing.T) {
 			chunks: []string{"echo 2;", "\x1b[17;29;0;1;8;1_", "\x1b[88;45;24;1;8;1_"},
 			want:   "echo 2;",
 		},
+		{
+			name:   "single_esc_cancels_menu_then_kitty_ctrl_x",
+			chunks: []string{"array_", "\t", "\x1b", "\x1b[120;5u"},
+			want:   "array_",
+		},
 	}
 
 	for _, tc := range cases {
@@ -94,7 +99,7 @@ func TestCLITtySplitAndSubmitWithCtrlXVariants(t *testing.T) {
 			var out bytes.Buffer
 			var testEd multiline.Editor
 			testEd.SetTty(wrapCLITty(&auto.Pilot{Text: tc.chunks, Width: 80, Height: 24}))
-			if err := configureMultilineEditor(&testEd, &out, simplehistory.New()); err != nil {
+			if err := configureMultilineEditor(&testEd, &out, simplehistory.New(), newCLICompleter()); err != nil {
 				t.Fatalf("configureMultilineEditor failed: %v", err)
 			}
 			got, err := testEd.Read(context.Background())

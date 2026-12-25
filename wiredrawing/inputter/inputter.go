@@ -60,13 +60,19 @@ func StandByInput(session *Session, inputPrompt string, saveFileName string) (bo
 	fmt.Println("------------------------------------------------")
 	fmt.Printf("Process Id: %v \n", processId)
 	fmt.Println("入力したコードの実行: Ctrl + X / Alt + Enter / Ctrl + Enter / 空行を2回")
+	fmt.Println("コード補完: 入力中に薄字予測(→で確定) / Tab または Ctrl + Space で候補一覧")
 	fmt.Println("直前までの入力内容を確認: Input `cat` ")
 	fmt.Println("直前の入力を取り消す: Input `rollback` ")
 	fmt.Println("シェルを終了する: Input `exit` then `yes` ")
 	fmt.Println("実行中の処理を停止する: Ctrl + C ")
-	fmt.Println("実行先・実行方式の確認と変更: Input `:config` / `:set` / `:mode` (`:help` で一覧) ")
+	fmt.Println("実行先・実行方式の確認と変更: Input `:config` / `:set` / `:mode` / `:symbols` (`:help` で一覧) ")
 	fmt.Println("------------------------------------------------")
 	session.PrintSummary()
+	session.InitSymbols()
+	if n := len(session.ProjectSymbols().Classes); n > 0 {
+		fmt.Println(config.ColorWrapping(config.Cyan,
+			fmt.Sprintf("[補完候補] %d クラス検出（:symbols で一覧表示 / 再読込）", n)))
+	}
 
 	wordsToExit := []string{
 		"y",
@@ -81,6 +87,18 @@ func StandByInput(session *Session, inputPrompt string, saveFileName string) (bo
 		PhpPath: session.Settings.PhpPath,
 	}
 	php.InitDB()
+
+	wiredrawing.SetCompletionProvider(wiredrawing.CompletionProvider{
+		IsLaravel:      session.IsLaravelMode,
+		ProjectSymbols: session.ProjectSymbols,
+		AccumulatedCode: func() string {
+			if session.EffectiveMode() == "repl" {
+				return php.AccumulatedCode()
+			}
+			return ""
+		},
+	})
+	defer wiredrawing.SetCompletionProvider(wiredrawing.CompletionProvider{})
 
 	helpMessages := []string{
 		"[help]",
