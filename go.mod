@@ -8,9 +8,10 @@ require (
 	charm.land/lipgloss/v2 v2.1.1
 	github.com/atotto/clipboard v0.1.4
 	github.com/charmbracelet/x/ansi v0.12.0
-	github.com/hymkor/go-multiline-ny v0.17.0
-	github.com/mattn/go-colorable v0.1.13
-	github.com/nyaosorg/go-readline-ny v1.6.2
+	github.com/hymkor/go-multiline-ny v0.23.1
+	github.com/mattn/go-colorable v0.1.14
+	github.com/nyaosorg/go-readline-ny v1.16.2
+	github.com/nyaosorg/go-ttyadapter v0.7.0
 	golang.org/x/sys v0.47.0
 )
 
@@ -24,7 +25,7 @@ require (
 	github.com/clipperhouse/displaywidth v0.11.0 // indirect
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
 	github.com/lucasb-eyer/go-colorful v1.4.1 // indirect
-	github.com/mattn/go-isatty v0.0.20 // indirect
+	github.com/mattn/go-isatty v0.0.22 // indirect
 	github.com/mattn/go-runewidth v0.0.31 // indirect
 	github.com/mattn/go-tty v0.0.7 // indirect
 	github.com/muesli/cancelreader v0.2.2 // indirect
@@ -32,5 +33,4 @@ require (
 	github.com/xo/terminfo v1.0.0 // indirect
 	golang.org/x/sync v0.22.0 // indirect
 	golang.org/x/term v0.26.0 // indirect
-	golang.org/x/text v0.20.0 // indirect
 )

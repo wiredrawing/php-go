@@ -14,7 +14,7 @@ import (
 	. "phpgo/errorhandler"
 	"regexp"
 
-	//_ "github.com/glebarez/go-sqlite"
+	"github.com/atotto/clipboard"
 	"github.com/hymkor/go-multiline-ny"
 	"github.com/mattn/go-colorable"
 	"github.com/nyaosorg/go-readline-ny"
@@ -84,29 +84,70 @@ const (
 	disableExtendedKeys = "\x1b[<u\x1b[>4;0m"
 )
 
-func initStdInput() {
-	type ac = readline.AnonymousCommand
-	Catch(ed.BindKey(keys.Delete, ac(ed.CmdBackwardDeleteChar)))
-	Catch(ed.BindKey(keys.Backspace, ac(ed.CmdBackwardDeleteChar)))
-	Catch(ed.BindKey(keys.Backspace, ac(ed.CmdBackwardDeleteChar)))
-	Catch(ed.BindKey(keys.CtrlBackslash, readline.AnonymousCommand(ed.Submit)))
-	Catch(ed.BindKey(keys.CtrlZ, readline.AnonymousCommand(ed.Submit)))
-	Catch(ed.BindKey(keys.CtrlUnderbar, readline.AnonymousCommand(ed.Submit)))
+type osClipboard struct{}
 
-	// Ctrl+Enter で入力内容を実行 (Submit) する。
-	// Windows (conhost / Windows Terminal) は Ctrl+Enter を LF(0x0A) として
-	// 送信するため CtrlJ で検出できる。
-	Catch(ed.BindKey(keys.CtrlJ, ac(ed.Submit)))
-	// Linux の多くの端末は素の状態では Enter と Ctrl+Enter をどちらも CR で
-	// 送信して区別できないため、enableExtendedKeys で有効化したプロトコルが
-	// 送ってくる Ctrl+Enter のシーケンスにもバインドする。
-	Catch(ed.BindKey(keys.Code("\x1b[13;5u"), ac(ed.Submit)))    // kitty protocol / xterm formatOtherKeys=1
-	Catch(ed.BindKey(keys.Code("\x1b[27;5;13~"), ac(ed.Submit))) // xterm modifyOtherKeys
+func (osClipboard) Read() (string, error) {
+	return clipboard.ReadAll()
+}
 
-	ed.SetPrompt(func(w io.Writer, lnum int) (int, error) {
+func (osClipboard) Write(s string) error {
+	return clipboard.WriteAll(s)
+}
+
+func configureMultilineEditor(editor *multiline.Editor, writer io.Writer, history readline.IHistory) error {
+	// BindKey は内部で editor.init() -> LineEditor.Init() を呼ぶため、
+	// Tty / Writer / History / Clipboard / Prompt は BindKey より前に設定する。
+	// 既定の fav.Tty (tty10pe.Tty) は Kitty CSI-u / modifyOtherKeys を途中分断するため、
+	// テスト等で Tty が差し替えられていない場合は cliTty を使用する。
+	if editor.LineEditor.Tty == nil {
+		editor.SetTty(newCLITty())
+	}
+	// To enable escape sequence on Windows.
+	// (On other operating systems, it can be omitted)
+	if writer != nil {
+		editor.SetWriter(writer)
+	}
+	if history != nil {
+		editor.SetHistory(history)
+	}
+	editor.SetHistoryCycling(true)
+	editor.LineEditor.Clipboard = osClipboard{}
+
+	editor.SetPrompt(func(w io.Writer, lnum int) (int, error) {
 		return fmt.Fprintf(w, "\033[0m%d:>>> ", lnum+1)
 	})
-	ed.SubmitOnEnterWhen(func(lines []string, index int) bool {
+
+	type ac = readline.AnonymousCommand
+	bindings := []struct {
+		key keys.Code
+		cmd readline.Command
+	}{
+		{keys.Delete, ac(editor.CmdBackwardDeleteChar)},
+		{keys.Backspace, ac(editor.CmdBackwardDeleteChar)},
+		{keys.CtrlBackslash, ac(editor.Submit)},
+		{keys.CtrlZ, ac(editor.Submit)},
+		{keys.CtrlUnderbar, ac(editor.Submit)},
+		// TUI と同様に Ctrl+X で入力途中からでも即座に実行 (Submit) する。
+		{keys.CtrlX, ac(editor.Submit)},
+		{keys.Code("\x1b[120;5u"), ac(editor.Submit)},    // kitty protocol Ctrl+X
+		{keys.Code("\x1b[27;5;120~"), ac(editor.Submit)}, // xterm modifyOtherKeys Ctrl+X
+		// Ctrl+Enter で入力内容を実行 (Submit) する。
+		// Windows (conhost / Windows Terminal) は Ctrl+Enter を LF(0x0A) として
+		// 送信するため CtrlJ で検出できる。
+		{keys.CtrlJ, ac(editor.Submit)},
+		// Linux の多くの端末は素の状態では Enter と Ctrl+Enter をどちらも CR で
+		// 送信して区別できないため、enableExtendedKeys で有効化したプロトコルが
+		// 送ってくる Ctrl+Enter のシーケンスにもバインドする。
+		{keys.Code("\x1b[13;5u"), ac(editor.Submit)},    // kitty protocol / xterm formatOtherKeys=1
+		{keys.Code("\x1b[27;5;13~"), ac(editor.Submit)}, // xterm modifyOtherKeys
+	}
+	for _, b := range bindings {
+		if err := editor.BindKey(b.key, b.cmd); err != nil {
+			return err
+		}
+	}
+
+	editor.SubmitOnEnterWhen(func(lines []string, index int) bool {
 		// 「:」で始まる1行（:mode・:set など）はEnterだけで確定する
 		if len(lines) == 1 && strings.HasPrefix(lines[0], ":") {
 			return true
@@ -133,27 +174,12 @@ func initStdInput() {
 			c++
 		}
 		return false
-		//if len(replaceLines) == 0 {
-		//	return false
-		//}
-		//// 最後の行が指定された値で終わっている場合はtrueを返却する
-		//var f string = replaceLines[len(replaceLines)-1]
-		//if InArray(f, worsToExis) {
-		//	return true
-		//}
-		//connected := strings.Join(replaceLines, "")
-		//// 入力内容の末尾が_(アンダースコア)で完了している場合はtrueを返却
-		//if strings.HasSuffix(connected, "_") {
-		//	return true
-		//}
-		//return false
 	})
-	// To enable escape sequence on Windows.
-	// (On other operating systems, it can be ommited)
-	ed.SetWriter(stdInputWriter)
+	return nil
+}
 
-	ed.SetHistory(stdInputHistory)
-	ed.SetHistoryCycling(true)
+func initStdInput() {
+	Catch(configureMultilineEditor(&ed, stdInputWriter, stdInputHistory))
 }
 
 // readLines は拡張キーボードプロトコルを有効化した状態で ed.Read を実行する。

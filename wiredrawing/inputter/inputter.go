@@ -14,7 +14,7 @@ func StandByInput(session *Session, inputPrompt string, saveFileName string) (bo
 	processId := os.Getpid()
 	fmt.Println("------------------------------------------------")
 	fmt.Printf("Process Id: %v \n", processId)
-	fmt.Println("入力したコードの実行: Alt + Enter / Ctrl + Enter / 空行を2回")
+	fmt.Println("入力したコードの実行: Ctrl + X / Alt + Enter / Ctrl + Enter / 空行を2回")
 	fmt.Println("直前までの入力内容を確認: Input `cat` ")
 	fmt.Println("直前の入力を取り消す: Input `rollback` ")
 	fmt.Println("シェルを終了する: Input `exit` then `yes` ")
