@@ -2,11 +2,56 @@ package inputter
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"phpgo/config"
+	"phpgo/highlight"
 	"phpgo/wiredrawing"
 	"strings"
+
+	"github.com/mattn/go-colorable"
 )
+
+var cliStdout = colorable.NewColorableStdout()
+
+// formatAccumulatedLogs は php.Cat() の蓄積済み PHP コードを行番号付き・
+// シンタックスハイライト済みの文字列へ整形する。
+// 複数行コメントや Heredoc をまたぐトークン状態を維持するため全体を一括解析する。
+func formatAccumulatedLogs(logs []map[string]interface{}) string {
+	if len(logs) == 0 {
+		return ""
+	}
+	rawLines := make([]string, len(logs))
+	for i, logEntry := range logs {
+		if s, ok := logEntry["text"].(string); ok {
+			rawLines[i] = s
+		}
+	}
+	highlighted := highlight.RenderLines(strings.Join(rawLines, "\n"))
+
+	var b strings.Builder
+	for index, raw := range rawLines {
+		if len(raw) == 0 {
+			continue
+		}
+		indexStr := fmt.Sprintf("%04d", index)
+		b.WriteString(config.ColorWrapping("34", indexStr))
+		b.WriteString(": ")
+		if index < len(highlighted) {
+			b.WriteString(highlighted[index])
+		} else {
+			b.WriteString(raw)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func printAccumulatedLogs(logs []map[string]interface{}) {
+	if out := formatAccumulatedLogs(logs); out != "" {
+		_, _ = io.WriteString(cliStdout, out)
+	}
+}
 
 // StandByInput 標準入力を待ち受ける関数（従来 CLI REPL モード）。
 // session には実行先（local・WSL・Docker）と実行方式（repl・once）を渡す。
@@ -98,16 +143,7 @@ func StandByInput(session *Session, inputPrompt string, saveFileName string) (bo
 			_ = php.Rollback()
 			php.RestoreOffset()
 			prompt = " " + inputPrompt + " "
-			logs := php.Cat()
-			for index, logEntry := range logs {
-				text := logEntry["text"].(string)
-				if len(text) == 0 {
-					continue
-				}
-				indexStr := fmt.Sprintf("%04d", index)
-				fmt.Print(config.ColorWrapping("34", indexStr) + ": ")
-				fmt.Println(config.ColorWrapping("32", text))
-			}
+			printAccumulatedLogs(php.Cat())
 			inputText = ""
 			continue
 		}
@@ -155,16 +191,7 @@ func StandByInput(session *Session, inputPrompt string, saveFileName string) (bo
 		}
 
 		if inputText == "cat" {
-			logs := php.Cat()
-			for index, logEntry := range logs {
-				text := logEntry["text"].(string)
-				if len(text) == 0 {
-					continue
-				}
-				indexStr := fmt.Sprintf("%04d", index)
-				fmt.Print(config.ColorWrapping("34", indexStr) + ": ")
-				fmt.Println(config.ColorWrapping("32", text))
-			}
+			printAccumulatedLogs(php.Cat())
 			inputText = ""
 			continue
 		}

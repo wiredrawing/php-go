@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"phpgo/config"
 	. "phpgo/errorhandler"
+	"phpgo/highlight"
 	"regexp"
 
 	"github.com/atotto/clipboard"
@@ -96,7 +97,7 @@ func (osClipboard) Write(s string) error {
 
 func configureMultilineEditor(editor *multiline.Editor, writer io.Writer, history readline.IHistory) error {
 	// BindKey は内部で editor.init() -> LineEditor.Init() を呼ぶため、
-	// Tty / Writer / History / Clipboard / Prompt は BindKey より前に設定する。
+	// Tty / Writer / History / Clipboard / Prompt / Highlight は BindKey より前に設定する。
 	// 既定の fav.Tty (tty10pe.Tty) は Kitty CSI-u / modifyOtherKeys を途中分断するため、
 	// テスト等で Tty が差し替えられていない場合は cliTty を使用する。
 	if editor.LineEditor.Tty == nil {
@@ -116,6 +117,11 @@ func configureMultilineEditor(editor *multiline.Editor, writer io.Writer, histor
 	editor.SetPrompt(func(w io.Writer, lnum int) (int, error) {
 		return fmt.Fprintf(w, "\033[0m%d:>>> ", lnum+1)
 	})
+
+	// TUI と同じ PHP 字句解析器・256色配色でリアルタイムにシンタックスハイライトする。
+	editor.Highlight = NewPHPReadlineHighlights()
+	editor.DefaultColor = highlight.ANSIReset
+	editor.ResetColor = highlight.ANSIReset
 
 	type ac = readline.AnonymousCommand
 	bindings := []struct {
