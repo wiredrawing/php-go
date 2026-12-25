@@ -14,6 +14,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/atotto/clipboard"
 
+	"phpgo/complete"
 	"phpgo/highlight"
 	"phpgo/runner"
 	"phpgo/wiredrawing/inputter"
@@ -1699,9 +1700,9 @@ func (a *App) refreshCompletion(manual bool) {
 	a.comp.open = true
 	a.comp.manual = manual
 	a.comp.items = items
-	a.comp.replaceStart = ctx.replaceStart
-	a.comp.replaceEnd = ctx.replaceEnd
-	a.comp.prefix = ctx.prefix
+	a.comp.replaceStart = ctx.ReplaceStart
+	a.comp.replaceEnd = ctx.ReplaceEnd
+	a.comp.prefix = ctx.Prefix
 	a.comp.selected = 0
 	a.comp.scrollTop = 0
 	if prevLabel != "" {
@@ -1730,11 +1731,8 @@ func (a *App) acceptCompletion() {
 	a.ensureHighlightCache()
 	row := a.editor.Line()
 	col := a.editor.Column()
-	if row >= 0 && row < len(a.highlightLines.Runes) && col < len(a.highlightLines.Runes[row]) {
-		if a.highlightLines.Runes[row][col] == '(' {
-			insertText = strings.TrimSuffix(insertText, "()")
-			insertText = strings.TrimSuffix(insertText, "(")
-		}
+	if row >= 0 && row < len(a.highlightLines.Runes) {
+		insertText = complete.TrimDuplicateParen(insertText, a.highlightLines.Runes[row], col)
 	}
 
 	a.pushUndoSnapshot()
