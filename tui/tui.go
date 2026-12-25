@@ -14,6 +14,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/atotto/clipboard"
 
+	"phpgo/highlight"
 	"phpgo/runner"
 	"phpgo/wiredrawing/inputter"
 )
@@ -158,7 +159,7 @@ type App struct {
 
 	highlightSrc   string
 	highlightLen   int
-	highlightLines phpHighlightLines
+	highlightLines highlight.Lines
 
 	projectSymbols runner.ProjectSymbols
 	symbolsKey     string
@@ -1657,7 +1658,7 @@ func (a *App) ensureHighlightCache() {
 	if edLen == 0 {
 		a.highlightSrc = ""
 		a.highlightLen = 0
-		a.highlightLines = tokenizePHP("")
+		a.highlightLines = highlight.Tokenize("")
 		return
 	}
 	if edLen != a.highlightLen {
@@ -1666,7 +1667,7 @@ func (a *App) ensureHighlightCache() {
 	if a.highlightSrc != a.lastEditorValue || a.highlightLen != edLen {
 		a.highlightSrc = a.lastEditorValue
 		a.highlightLen = edLen
-		a.highlightLines = tokenizePHP(a.highlightSrc)
+		a.highlightLines = highlight.Tokenize(a.highlightSrc)
 	}
 }
 
@@ -1729,8 +1730,8 @@ func (a *App) acceptCompletion() {
 	a.ensureHighlightCache()
 	row := a.editor.Line()
 	col := a.editor.Column()
-	if row >= 0 && row < len(a.highlightLines.runes) && col < len(a.highlightLines.runes[row]) {
-		if a.highlightLines.runes[row][col] == '(' {
+	if row >= 0 && row < len(a.highlightLines.Runes) && col < len(a.highlightLines.Runes[row]) {
+		if a.highlightLines.Runes[row][col] == '(' {
 			insertText = strings.TrimSuffix(insertText, "()")
 			insertText = strings.TrimSuffix(insertText, "(")
 		}
@@ -1763,7 +1764,7 @@ func (a *App) renderEditorViewWithCursor() (string, editorCursorPos) {
 	if edLen == 0 {
 		a.highlightSrc = ""
 		a.highlightLen = 0
-		a.highlightLines = phpHighlightLines{}
+		a.highlightLines = highlight.Lines{}
 		digits := len(strconv.Itoa(a.editor.MaxHeight))
 		if digits < 1 {
 			digits = 1

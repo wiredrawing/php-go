@@ -8,6 +8,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 
+	"phpgo/highlight"
 	"phpgo/runner"
 )
 
@@ -223,11 +224,11 @@ type completionContext struct {
 }
 
 // extractCompletionContext はカーソル直前の入力文脈を解析する。
-func extractCompletionContext(hl phpHighlightLines, row, col int, manual bool) completionContext {
-	if row < 0 || row >= len(hl.runes) {
+func extractCompletionContext(hl highlight.Lines, row, col int, manual bool) completionContext {
+	if row < 0 || row >= len(hl.Runes) {
 		return completionContext{}
 	}
-	line := hl.runes[row]
+	line := hl.Runes[row]
 	if col < 0 {
 		col = 0
 	}
@@ -236,16 +237,16 @@ func extractCompletionContext(hl phpHighlightLines, row, col int, manual bool) c
 	}
 
 	// コメントや通常文字列リテラル内では自動補完を出さない（"$var" 補間変数は許可）
-	if !manual && col > 0 && row < len(hl.kinds) && col-1 < len(hl.kinds[row]) {
-		k := hl.kinds[row][col-1]
-		if k == phpTokComment || k == phpTokString || k == phpTokEscape {
+	if !manual && col > 0 && row < len(hl.Kinds) && col-1 < len(hl.Kinds[row]) {
+		k := hl.Kinds[row][col-1]
+		if k == highlight.TokComment || k == highlight.TokString || k == highlight.TokEscape {
 			return completionContext{}
 		}
 	}
 
 	// カーソル直前の識別子部分を後方走査
 	identStart := col
-	for identStart > 0 && isPHPIdentPart(line[identStart-1]) {
+	for identStart > 0 && highlight.IsIdentPart(line[identStart-1]) {
 		identStart--
 	}
 
@@ -298,7 +299,7 @@ func extractCompletionContext(hl phpHighlightLines, row, col int, manual bool) c
 	hasBackslash := false
 	for qualStart > 0 {
 		ch := line[qualStart-1]
-		if isPHPIdentPart(ch) {
+		if highlight.IsIdentPart(ch) {
 			qualStart--
 			continue
 		}
@@ -333,7 +334,7 @@ func extractCompletionContext(hl phpHighlightLines, row, col int, manual bool) c
 	}
 
 	prevWordStart := prevWordEnd
-	for prevWordStart > 0 && isPHPIdentPart(line[prevWordStart-1]) {
+	for prevWordStart > 0 && highlight.IsIdentPart(line[prevWordStart-1]) {
 		prevWordStart--
 	}
 	prevWord := strings.ToLower(string(line[prevWordStart:prevWordEnd]))
@@ -416,7 +417,7 @@ func extractReceiverBefore(line []rune, opPos int) string {
 					// 括弧直前の識別子列を辿る
 					callEnd := skipHorizSpacesBackward(line, i)
 					callStart := callEnd
-					for callStart > 0 && (isPHPIdentPart(line[callStart-1]) || line[callStart-1] == '\\' || line[callStart-1] == ':' || line[callStart-1] == '-' || line[callStart-1] == '>' || line[callStart-1] == '$') {
+					for callStart > 0 && (highlight.IsIdentPart(line[callStart-1]) || line[callStart-1] == '\\' || line[callStart-1] == ':' || line[callStart-1] == '-' || line[callStart-1] == '>' || line[callStart-1] == '$') {
 						callStart--
 					}
 					return strings.TrimSpace(string(line[callStart:callEnd])) + "()"
@@ -431,7 +432,7 @@ func extractReceiverBefore(line []rune, opPos int) string {
 	start := end
 	for start > 0 {
 		ch := line[start-1]
-		if isPHPIdentPart(ch) || ch == '\\' {
+		if highlight.IsIdentPart(ch) || ch == '\\' {
 			start--
 			continue
 		}
@@ -576,7 +577,7 @@ func analyzeBufferSymbols(code string) bufferSymbols {
 // buildCompletions は現在の文脈・バッファ・プロジェクトシンボルからランク付け済み候補一覧を生成する。
 func buildCompletions(
 	code string,
-	hl phpHighlightLines,
+	hl highlight.Lines,
 	row, col int,
 	manual bool,
 	isLaravel bool,
@@ -1113,7 +1114,7 @@ func collectGeneralCompletions(ctx completionContext, buf bufferSymbols, proj ru
 	}
 
 	// 6. PHP 型・リテラル
-	for typ := range phpTypesAndLiterals {
+	for typ := range highlight.TypesAndLiterals {
 		if sc, ok := matchScore(query, typ); ok {
 			out = append(out, completionItem{
 				Label:      typ,
@@ -1126,7 +1127,7 @@ func collectGeneralCompletions(ctx completionContext, buf bufferSymbols, proj ru
 	}
 
 	// 7. PHP キーワード
-	for kw := range phpKeywords {
+	for kw := range highlight.Keywords {
 		if sc, ok := matchScore(query, kw); ok {
 			out = append(out, completionItem{
 				Label:      kw,
